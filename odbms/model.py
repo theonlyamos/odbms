@@ -2,11 +2,12 @@ from datetime import datetime
 from typing import Optional, Self, Union, Any, List, Dict, Type, ClassVar, cast, Callable, Coroutine, Annotated, get_args, get_origin, Sequence
 import inspect
 import json
+import re
 import asyncio
 
 from bson.objectid import ObjectId
 import inflect
-from pydantic import BaseModel, Field, ValidationError, field_serializer
+from pydantic import BaseModel, Field, ValidationError, field_serializer, model_validator
 from pydantic.json import pydantic_encoder
 from .dbms import DBMS
 from .orms.mongodb import MongoDB
@@ -130,6 +131,53 @@ class Model(BaseModel, metaclass=ModelMetaclass):
     _before_delete_hooks: ClassVar[List[Callable[[Any], Coroutine[Any, Any, None]]]] = []
     _after_delete_hooks: ClassVar[List[Callable[[Any], Coroutine[Any, Any, None]]]] = []
     
+    @staticmethod
+    def _parse_datetime(value: Any) -> Optional[datetime]:
+        """Parse datetime from string, supporting ISO format and common strftime formats."""
+        if value is None or isinstance(value, datetime):
+            return value
+        if not isinstance(value, str):
+            return None
+        try:
+            return datetime.fromisoformat(value.replace('Z', '+00:00'))
+        except ValueError:
+            pass
+        for fmt in ("%a %b %d %Y %H:%M:%S", "%Y-%m-%d %H:%M:%S"):
+            try:
+                return datetime.strptime(value, fmt)
+            except ValueError:
+                pass
+        return None
+    
+    @model_validator(mode='before')
+    @classmethod
+    def _parse_datetime_fields(cls, data: Any) -> Any:
+        """Parse datetime strings for all datetime-typed fields before validation."""
+        if not isinstance(data, dict):
+            return data
+        result = dict(data)
+        for key, value in result.items():
+            if key not in cls.model_fields or value is None:
+                continue
+            field_info = cls.model_fields[key]
+            ann = field_info.annotation
+            origin = get_origin(ann)
+            if origin is Annotated:
+                ann = get_args(ann)[0]
+                origin = get_origin(ann)
+            if origin is Union:
+                ann = next((a for a in get_args(ann) if a is not type(None)), ann)
+            if ann is datetime and isinstance(value, str):
+                parsed = cls._parse_datetime(value)
+                if parsed is not None:
+                    result[key] = parsed
+            elif ann is dict and isinstance(value, str):
+                try:
+                    result[key] = json.loads(value) if value else None
+                except (json.JSONDecodeError, TypeError):
+                    pass
+        return result
+    
     def __init__(self, **data):
         # First call Pydantic's __init__ to properly initialize the model
         super().__init__(**data)
@@ -172,15 +220,21 @@ class Model(BaseModel, metaclass=ModelMetaclass):
     
     @classmethod
     def table_name(cls) -> str:
-        '''Get the table name for the model.'''
+        '''Get the table name for the model. Defaults to plural snake_case of class name.'''
         if cls.__table_name__:
             return cls.__table_name__
         if cls.TABLE_NAME:
             return cls.TABLE_NAME
-        
-        name = cls.__name__.lower()
+        snake = re.sub(r'(?<!^)(?=[A-Z])', '_', cls.__name__).lower()
         p = inflect.engine()
-        return cast(str, p.plural(name))
+        return cast(str, p.plural(snake))
+    
+    @staticmethod
+    def _db():
+        """Return the database connection. Raises if not initialized."""
+        if DBMS.Database is None:
+            raise RuntimeError("Database not initialized")
+        return DBMS.Database
     
     @classmethod
     def create_table(cls):
