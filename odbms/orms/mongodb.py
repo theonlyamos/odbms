@@ -142,3 +142,9 @@ class MongoDB(Database):
         if self.db is None:
             raise RuntimeError("Database not connected")
         return await self.db[table].aggregate(pipeline).to_list(None)
+
+    async def drop_collection(self, table: str) -> None:
+        """Drop a collection (MongoDB only). No-op if collection does not exist."""
+        if self.db is None:
+            raise RuntimeError("Database not connected")
+        await self.db[table].drop()

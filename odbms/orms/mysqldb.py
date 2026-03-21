@@ -119,21 +119,33 @@ class MysqlDB(ORM):
                 return cur.lastrowid or 0
 
     @classmethod
-    async def find(cls, table: str, filter: dict = {}, columns: list = ['*']) -> List[Dict[str, Any]]:
+    async def find(
+        cls,
+        table: str,
+        filter: dict = {},
+        columns: list = ['*'],
+        skip: int = 0,
+        limit: Optional[int] = None,
+        **kwargs: Any,
+    ) -> List[Dict[str, Any]]:
         if cls._pool is None:
             raise RuntimeError("Database not connected")
 
         quoted_table = SQLIdentifier.quote_identifier(table, 'mysql')
         col_str = SQLIdentifier.quote_identifiers(columns, 'mysql') if columns != ['*'] else '*'
         query = f'SELECT {col_str} FROM {quoted_table}'
+        params: list[Any] = list(filter.values()) if filter else []
         
         if filter:
             conditions = ' AND '.join([f'{SQLIdentifier.quote_identifier(k, "mysql")} = %s' for k in filter.keys()])
             query += f' WHERE {conditions}'
+        if limit is not None:
+            query += ' LIMIT %s OFFSET %s'
+            params.extend([int(limit), int(skip)])
 
         async with cls._pool.acquire() as conn:
             async with conn.cursor(DictCursor) as cur:
-                await cur.execute(query, tuple(filter.values()))
+                await cur.execute(query, tuple(params))
                 results = await cur.fetchall()
                 return [dict(row) for row in results]
 

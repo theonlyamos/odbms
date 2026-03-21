@@ -309,7 +309,7 @@ class Model(BaseModel, metaclass=ModelMetaclass):
     
     @classmethod
     def drop_table(cls):
-        if DBMS.Database is not None and DBMS.Database.dbms != 'mongodb':
+        if DBMS.Database is not None:
             try:
                 loop = asyncio.get_running_loop()
             except RuntimeError:
@@ -321,11 +321,27 @@ class Model(BaseModel, metaclass=ModelMetaclass):
                 asyncio.run(cls._drop_table_async())
     
     @classmethod
+    async def drop_physical_store_async(cls, store_name: str) -> None:
+        """Drop a backing SQL table or Mongo collection by explicit name.
+
+        Does not read ``TABLE_NAME`` or ``table_name()`` — safe under concurrent requests
+        when the name is validated by the caller.
+        """
+        if DBMS.Database is None or not store_name:
+            return
+        if DBMS.Database.dbms == 'mongodb':
+            drop_fn = getattr(DBMS.Database, 'drop_collection', None)
+            if drop_fn is not None:
+                await drop_fn(store_name)
+            return
+        query = f"DROP TABLE IF EXISTS {store_name};"
+        await DBMS.Database.query(query)
+
+    @classmethod
     async def _drop_table_async(cls):
-        if DBMS.Database is not None and DBMS.Database.dbms != 'mongodb':
-            table_name = cls.table_name()
-            query = f"DROP TABLE IF EXISTS {table_name};"
-            await DBMS.Database.query(query)
+        if DBMS.Database is None:
+            return
+        await cls.drop_physical_store_async(cls.table_name())
     
     @staticmethod
     def get_column_type(attr_type: Any) -> str:

@@ -84,7 +84,14 @@ class SQLiteDB(Database):
             conn.commit()
             return cursor
     
-    async def find(self, table: str, params: Optional[Dict[str, Any]] = None) -> List[Dict]:
+    async def find(
+        self,
+        table: str,
+        params: Optional[Dict[str, Any]] = None,
+        skip: int = 0,
+        limit: Optional[int] = None,
+        **kwargs: Any,
+    ) -> List[Dict]:
         quoted_table = SQLIdentifier.quote_identifier(table, 'sqlite')
         query = f"SELECT * FROM {quoted_table}"
         sql_params = {}
@@ -96,6 +103,10 @@ class SQLiteDB(Database):
             )
             query += f" WHERE {conditions}"
             sql_params = params
+        if limit is not None:
+            lim = int(limit)
+            off = int(skip)
+            query += f" LIMIT {lim} OFFSET {off}"
         
         with self._get_connection() as conn:
             cursor = conn.cursor()

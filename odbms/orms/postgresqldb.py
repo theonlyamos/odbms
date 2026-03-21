@@ -120,23 +120,34 @@ class PostgresqlDB(ORM):
                 return cur.rowcount
 
     @classmethod
-    async def find(cls, table: str, filter: Optional[Dict[str, Any]] = None, columns: list = ['*']) -> List[Dict[str, Any]]:
+    async def find(
+        cls,
+        table: str,
+        filter: Optional[Dict[str, Any]] = None,
+        columns: list = ['*'],
+        skip: int = 0,
+        limit: Optional[int] = None,
+        **kwargs: Any,
+    ) -> List[Dict[str, Any]]:
         if cls._pool is None:
             raise RuntimeError("Database not connected")
 
         quoted_table = SQLIdentifier.quote_identifier(table, 'postgresql')
         col_str = SQLIdentifier.quote_identifiers(columns, 'postgresql') if columns != ['*'] else '*'
         query = f'SELECT {col_str} FROM {quoted_table}'
-        params = ()
+        params: list[Any] = []
         
         if filter:
             conditions = ' AND '.join([f'{SQLIdentifier.quote_identifier(k, "postgresql")} = %s' for k in filter.keys()])
             query += f' WHERE {conditions}'
-            params = tuple(filter.values())
+            params = list(filter.values())
+        if limit is not None:
+            query += ' LIMIT %s OFFSET %s'
+            params.extend([int(limit), int(skip)])
 
         async with cls._pool.acquire() as conn:
             async with conn.cursor() as cur:
-                await cur.execute(query, params)
+                await cur.execute(query, tuple(params))
                 results = await cur.fetchall()
                 if not results or cur.description is None:
                     return []
