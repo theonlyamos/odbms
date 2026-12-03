@@ -323,6 +323,19 @@ class SQLDatabase(Database):
         await self._end(self._pop_tx(), commit=False)
 
     async def _end(self, tx: Transaction, commit: bool) -> None:
+        # tx is already popped from the caller's context, so it must be settled and its connection
+        # released even if the caller is cancelled (e.g. while waiting on tx.lock): run it as its
+        # own task and, on cancel, wait for it before re-raising.
+        end = asyncio.ensure_future(self._settle(tx, commit))
+        try:
+            await asyncio.shield(end)
+        except asyncio.CancelledError:
+            await asyncio.wait([end])
+            if not end.cancelled():
+                end.exception()  # mark retrieved; the caller sees the cancellation
+            raise
+
+    async def _settle(self, tx: Transaction, commit: bool) -> None:
         # Under the statement lock: in-flight statements from child tasks finish first, and later
         # ones see the transaction inactive and get their own connection.
         async with tx.lock:
@@ -482,9 +495,10 @@ def _equalities(conditions: Conditions) -> Dict[str, Any]:
             continue
         if key.startswith('$'):
             continue
+        key = 'id' if key == '_id' else key
         if isinstance(value, dict) and value and all(str(k).startswith('$') for k in value):
             if '$eq' in value:
                 out[key] = value['$eq']
             continue
-        out['id' if key == '_id' else key] = value
+        out[key] = value
     return out

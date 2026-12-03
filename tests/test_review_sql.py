@@ -90,6 +90,35 @@ async def test_cancel_during_sqlite_begin_leaves_no_open_transaction(tmp_path, m
         await db.disconnect()
 
 
+async def test_cancel_while_rollback_waits_for_lock_still_releases_transaction(tmp_path):
+    db = SQLiteDB(database=tmp_path / 'r.db')
+    await db.connect()
+    try:
+        await db.query('CREATE TABLE t (v INTEGER)')
+        await db.begin_transaction()
+        await db.insert_one('t', {'v': 1})
+        tx = db._current_tx()
+        await tx.lock.acquire()  # stands in for a child task's in-flight statement
+        task = asyncio.ensure_future(db.rollback())
+        await asyncio.sleep(0.05)
+        task.cancel()
+        await asyncio.sleep(0.05)
+        tx.lock.release()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert not db._conn.in_transaction
+        await asyncio.wait_for(db.insert_one('t', {'v': 2}), 2)  # the connection was released
+        assert [r['v'] for r in await db.find('t')] == [2]  # and the cancelled rollback still ran
+    finally:
+        await db.disconnect()
+
+
+async def test_upsert_with_eq_on_id_alias_inserts_the_id(db):
+    await db.query(f'CREATE TABLE upi (id {PK[db.dbms]}, v INTEGER)')
+    assert await db.update_one('upi', {'_id': {'$eq': 7}}, {'v': 1}, upsert=True) == 0
+    assert [(r['id'], r['v']) for r in await db.find('upi')] == [(7, 1)]
+
+
 async def test_pool_close_during_creation_closes_the_new_pool():
     closed = []
     made = object()
