@@ -1,6 +1,8 @@
+__version__ = '0.6.0'
+
 from .dbms import DBMS
 from .database import Database
-from .model import Model
+from .model import Model, PyObjectId
 from .query_utils import SQLIdentifier, QueryBuilder
 from .cache import QueryCache, cached_query
 from .fields import (
@@ -8,6 +10,7 @@ from .fields import (
     StringField,
     IntegerField,
     FloatField,
+    DecimalField,
     BooleanField,
     DateTimeField,
     EmailField,
@@ -16,18 +19,24 @@ from .fields import (
     JSONField,
     EnumField,
     ListField,
+    PasswordField,
+    IPAddressField,
+    IDField,
+    ComputedField,
     OneToOne,
     OneToMany,
     ManyToOne,
-    ManyToMany
+    ManyToMany,
 )
 
 normalise = Model.normalise
 
 __all__ = [
+    '__version__',
     'DBMS',
     'Database',
     'Model',
+    'PyObjectId',
     'SQLIdentifier',
     'QueryBuilder',
     'QueryCache',
@@ -37,6 +46,7 @@ __all__ = [
     'StringField',
     'IntegerField',
     'FloatField',
+    'DecimalField',
     'BooleanField',
     'DateTimeField',
     'EmailField',
@@ -45,9 +55,12 @@ __all__ = [
     'JSONField',
     'EnumField',
     'ListField',
+    'PasswordField',
+    'IPAddressField',
+    'IDField',
+    'ComputedField',
     'OneToOne',
     'OneToMany',
     'ManyToOne',
-    'ManyToMany'
+    'ManyToMany',
 ]
-

@@ -1,150 +1,239 @@
-from typing import Dict, List, Any, Optional, Union
-import asyncio
-from motor.motor_asyncio import AsyncIOMotorClient, AsyncIOMotorDatabase
-from bson import ObjectId
-from pydantic import BaseModel
+"""MongoDB backend built on PyMongo's native asyncio API (Motor is deprecated)."""
+import re
+from datetime import date, datetime
+from decimal import Decimal
+from enum import Enum
+from typing import Any, Dict, List, Optional, Union
 
-from ..database import Database
+from bson import Decimal128, ObjectId
+from bson.errors import InvalidId
+from pymongo import AsyncMongoClient
+
+from ..database import Conditions, Database, Sort, normalize_sort
+from .sql import LoopBoundPool
+
+
+def _like_to_regex(pattern: str) -> str:
+    out = []
+    for ch in pattern:
+        out.append('.*' if ch == '%' else '.' if ch == '_' else re.escape(ch))
+    return '^' + ''.join(out) + '$'
+
+
+def _encode(value: Any) -> Any:
+    """Python values BSON can't store natively -> storable equivalents."""
+    if isinstance(value, dict):
+        return {k: _encode(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple, set, frozenset)):
+        return [_encode(v) for v in value]
+    if isinstance(value, Enum):
+        return _encode(value.value)
+    if isinstance(value, Decimal):
+        return Decimal128(value)
+    if isinstance(value, date) and not isinstance(value, datetime):
+        return datetime(value.year, value.month, value.day)
+    return value
+
+
+def _decode(value: Any) -> Any:
+    if isinstance(value, dict):
+        return {k: _decode(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_decode(v) for v in value]
+    if isinstance(value, Decimal128):
+        return value.to_decimal()
+    return value
+
+
+def _to_object_id(value: Any) -> Any:
+    if isinstance(value, str):
+        try:
+            return ObjectId(value)
+        except (InvalidId, TypeError):
+            return value
+    return value
+
 
 class MongoDB(Database):
-    """MongoDB database implementation."""
-    
+    """MongoDB database. Transactions need a replica set or sharded cluster (a MongoDB requirement)."""
+
+    dbms = 'mongodb'
+
     def __init__(self, **kwargs):
         super().__init__(**kwargs)
-        self.dbms = 'mongodb'
-        self.client: Optional[AsyncIOMotorClient] = None
-        self.db: Optional[AsyncIOMotorDatabase] = None
-        self._loop = None
-    
-    def _convert_id(self, conditions: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
-        """Convert string _id to ObjectId."""
-        if not conditions:
-            return {}
-        
-        conditions = conditions.copy()
-        if '_id' in conditions:
-            if not isinstance(conditions['_id'], ObjectId):
-                try:
-                    conditions['_id'] = ObjectId(conditions['_id'])
-                except (TypeError, ValueError):
-                    # If conversion fails, keep original value
-                    pass
-        return conditions
+        self._client = LoopBoundPool(self._create_client, lambda client: client.close())
 
-    def connect(self):
-        """Connect to MongoDB."""
-        host = self.config.get('host', 'localhost')
-        port = self.config.get('port', 27017)
-        database = self.config['database']
-        
-        # Ensure port is an integer
-        if isinstance(port, str):
-            port = int(port)
-        
-        self.client = AsyncIOMotorClient(host=host, port=port)
-        self.db = self.client[database]
-    
-    def disconnect(self):
-        """Disconnect from MongoDB."""
-        if self.client is not None:
-            self.client.close()
-            self.client = None
-            self.db = None
-    
-    async def find(self, table: str, conditions: Optional[Dict[str, Any]] = None,
-                  skip: int = 0, limit: int = 100, sort: Optional[List[tuple]] = None) -> List[Dict[str, Any]]:
-        """Find records matching conditions with pagination and sorting."""
-        if self.db is None:
-            raise RuntimeError("Database not connected")
-        conditions = self._convert_id(conditions)
-        cursor = self.db[table].find(conditions)
-        if sort:
-            cursor = cursor.sort(sort)
-        cursor = cursor.skip(skip).limit(limit)
-        return await cursor.to_list(length=None)
-    
-    async def find_one(self, table: str, conditions: Dict[str, Any]) -> Optional[Dict[str, Any]]:
-        """Find a single record matching conditions."""
-        if self.db is None:
-            raise RuntimeError("Database not connected")
-        conditions = self._convert_id(conditions)
-        return await self.db[table].find_one(conditions)
-    
+    async def _create_client(self) -> AsyncMongoClient:
+        c = self.config
+        options = dict(c.get('options') or {})
+        if c.get('username'):
+            options.setdefault('username', c['username'])
+            options.setdefault('password', c.get('password'))
+        host = c.get('host') or 'localhost'
+        if host.startswith(('mongodb://', 'mongodb+srv://')):  # full connection string, e.g. Atlas
+            return AsyncMongoClient(host, **options)
+        return AsyncMongoClient(host=host, port=int(c.get('port') or 27017), **options)
+
+    async def _db(self):
+        return (await self._client.get())[self.config['database']]
+
+    async def _coll(self, table: str):
+        return (await self._db())[table]
+
+    def _session(self):
+        tx = self._tx.get()
+        return tx[0] if tx else None
+
+    async def connect(self) -> None:
+        client = await self._client.get()
+        await client.admin.command('ping')
+
+    async def disconnect(self) -> None:
+        await self._client.close()
+
+    # Filters -----------------------------------------------------------------------
+    def _filter(self, conditions: Conditions) -> Dict[str, Any]:
+        """Convert _id strings to ObjectIds and odbms' $like/$ilike extensions to $regex."""
+        out: Dict[str, Any] = {}
+        for key, value in (conditions or {}).items():
+            if key in ('$or', '$and', '$nor'):
+                out[key] = [self._filter(c) for c in value]
+            elif isinstance(value, dict) and value and all(str(k).startswith('$') for k in value):
+                out[key] = self._operators(key, value)
+            else:
+                out[key] = _to_object_id(value) if key == '_id' else _encode(value)
+        return out
+
+    def _operators(self, key: str, ops: Dict[str, Any]) -> Dict[str, Any]:
+        out: Dict[str, Any] = {}
+        for op, value in ops.items():
+            if op in ('$like', '$ilike'):
+                out['$regex'] = _like_to_regex(value)
+                if op == '$ilike':
+                    out['$options'] = 'i'
+            elif op in ('$in', '$nin') and (isinstance(value, (str, bytes, dict)) or not hasattr(value, '__iter__')):
+                raise TypeError(f"{op} expects a list of values, got {type(value).__name__}")
+            elif key == '_id' and op in ('$in', '$nin'):
+                out[op] = [_to_object_id(v) for v in value]
+            elif key == '_id':
+                out[op] = _to_object_id(value)
+            else:
+                out[op] = _encode(value)
+        return out
+
+    # CRUD --------------------------------------------------------------------------
+    async def query(self, query: Any, params: Any = None) -> Any:
+        """Run a database command, e.g. await db.query({'ping': 1})."""
+        return await (await self._db()).command(query, session=self._session())
+
+    async def find(self, table: str, conditions: Conditions = None, skip: int = 0, limit: Optional[int] = None,
+                   sort: Sort = None, projection: Optional[List[str]] = None) -> List[Dict[str, Any]]:
+        if limit is not None and int(limit) <= 0:
+            return []  # same as SQL's LIMIT 0 (MongoDB itself treats limit 0 as "no limit")
+        cursor = (await self._coll(table)).find(
+            self._filter(conditions), projection or None, session=self._session())
+        pairs = normalize_sort(sort)
+        if pairs:
+            cursor = cursor.sort(pairs)
+        if skip:
+            cursor = cursor.skip(int(skip))
+        if limit is not None:
+            cursor = cursor.limit(int(limit))
+        return [_decode(doc) for doc in await cursor.to_list(None)]
+
+    async def find_one(self, table: str, conditions: Conditions = None, projection: Optional[List[str]] = None,
+                       sort: Sort = None) -> Optional[Dict[str, Any]]:
+        rows = await self.find(table, conditions, limit=1, sort=sort, projection=projection)
+        return rows[0] if rows else None
+
     async def insert_one(self, table: str, data: Dict[str, Any]) -> Any:
-        """Insert a record."""
-        if self.db is None:
-            raise RuntimeError("Database not connected")
-        result = await self.db[table].insert_one(data)
-        return str(result.inserted_id)
-    
-    async def insert_many(self, table: str, data: List[Dict[str, Any]]) -> List[str]:
-        """Insert multiple records."""
-        if self.db is None:
-            raise RuntimeError("Database not connected")
-        result = await self.db[table].insert_many(data)
-        return [str(id) for id in result.inserted_ids]
-    
-    async def update_one(self, table: str, conditions: Dict[str, Any], data: Dict[str, Any], upsert: bool = False, **kwargs: Dict[str, Any]) -> int:
-        """Update a single record matching conditions."""
-        if self.db is None:
-            raise RuntimeError("Database not connected")
-        conditions = self._convert_id(conditions)
-        result = await self.db[table].update_one(conditions, {'$set': data}, upsert=upsert)
-        return result.modified_count
-    
-    async def update_many(self, table: str, conditions: Dict[str, Any], data: Dict[str, Any], upsert: bool = False, **kwargs: Dict[str, Any]) -> int:
-        """Update multiple records matching conditions."""
-        if self.db is None:
-            raise RuntimeError("Database not connected")
-        conditions = self._convert_id(conditions)
-        result = await self.db[table].update_many(conditions, {'$set': data}, upsert=upsert)
-        return result.modified_count
-    
+        doc = _encode(dict(data))  # copy: PyMongo adds _id to the dict it is given
+        if doc.get('_id') is None:
+            doc.pop('_id', None)
+        result = await (await self._coll(table)).insert_one(doc, session=self._session())
+        return str(result.inserted_id) if isinstance(result.inserted_id, ObjectId) else result.inserted_id
 
-    async def delete_one(self, table: str, conditions: Dict[str, Any]) -> int:
-        """Delete a single record matching conditions."""
-        if self.db is None:
-            raise RuntimeError("Database not connected")
-        conditions = self._convert_id(conditions)
-        result = await self.db[table].delete_one(conditions)
-        return result.deleted_count
-    
-    async def delete_many(self, table: str, conditions: Dict[str, Any]) -> int:
-        """Delete multiple records matching conditions."""
-        if self.db is None:
-            raise RuntimeError("Database not connected")
-        conditions = self._convert_id(conditions)
-        result = await self.db[table].delete_many(conditions)
-        return result.deleted_count
-    
-    async def sum(self, table: str, column: str, conditions: Optional[Dict[str, Any]] = None) -> Union[int, float]:
-        """Sum values in a column."""
-        if self.db is None:
-            raise RuntimeError("Database not connected")
-        conditions = self._convert_id(conditions)
-        pipeline = [
-            {'$match': conditions or {}},
-            {'$group': {'_id': None, 'total': {'$sum': f'${column}'}}}
-        ]
-        
-        result = await self.db[table].aggregate(pipeline).to_list(length=1)
-        return float(result[0]['total']) if result else 0
+    async def insert_many(self, table: str, data: List[Dict[str, Any]]) -> List[Any]:
+        if not data:
+            return []
+        docs = [_encode({k: v for k, v in d.items() if not (k == '_id' and v is None)}) for d in data]
+        result = await (await self._coll(table)).insert_many(docs, session=self._session())
+        return [str(i) if isinstance(i, ObjectId) else i for i in result.inserted_ids]
 
-    async def count(self, table: str, conditions: Optional[Dict[str, Any]] = None) -> int:
-        """Count documents."""
-        if self.db is None:
-            raise RuntimeError("Database not connected")
-        conditions = self._convert_id(conditions)
-        return await self.db[table].count_documents(conditions or {})
+    @staticmethod
+    def _set(data: Dict[str, Any]) -> Dict[str, Any]:
+        data = {k: v for k, v in data.items() if k != '_id'}
+        if not data:
+            raise ValueError("No data to update")
+        return {'$set': _encode(data)}
+
+    async def update_one(self, table: str, conditions: Conditions, data: Dict[str, Any], upsert: bool = False) -> int:
+        result = await (await self._coll(table)).update_one(
+            self._filter(conditions), self._set(data), upsert=upsert, session=self._session())
+        return result.matched_count
+
+    async def update_many(self, table: str, conditions: Conditions, data: Dict[str, Any], upsert: bool = False) -> int:
+        result = await (await self._coll(table)).update_many(
+            self._filter(conditions), self._set(data), upsert=upsert, session=self._session())
+        return result.matched_count
+
+    async def delete_one(self, table: str, conditions: Conditions) -> int:
+        result = await (await self._coll(table)).delete_one(self._filter(conditions), session=self._session())
+        return result.deleted_count
+
+    async def delete_many(self, table: str, conditions: Conditions) -> int:
+        result = await (await self._coll(table)).delete_many(self._filter(conditions), session=self._session())
+        return result.deleted_count
+
+    async def count(self, table: str, conditions: Conditions = None) -> int:
+        return await (await self._coll(table)).count_documents(self._filter(conditions), session=self._session())
+
+    async def sum(self, table: str, column: str, conditions: Conditions = None) -> Union[int, float]:
+        pipeline = [{'$match': self._filter(conditions)}, {'$group': {'_id': None, 'total': {'$sum': f'${column}'}}}]
+        rows = await self.aggregate(table, pipeline)
+        return rows[0]['total'] if rows else 0
 
     async def aggregate(self, table: str, pipeline: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
-        """Perform aggregation."""
-        if self.db is None:
-            raise RuntimeError("Database not connected")
-        return await self.db[table].aggregate(pipeline).to_list(None)
+        cursor = await (await self._coll(table)).aggregate(pipeline, session=self._session())
+        return [_decode(doc) for doc in await cursor.to_list(None)]
+
+    # Schema ------------------------------------------------------------------------
+    async def create_index(self, table: str, columns: Union[str, List[str]], unique: bool = False,
+                           name: Optional[str] = None) -> None:
+        columns = [columns] if isinstance(columns, str) else list(columns)
+        name = name or f"{'uq' if unique else 'ix'}_{table}_{'_'.join(columns)}"
+        await (await self._coll(table)).create_index([(c, 1) for c in columns], unique=unique, name=name)
+
+    async def drop_table(self, table: str) -> None:
+        await (await self._coll(table)).drop()
 
     async def drop_collection(self, table: str) -> None:
-        """Drop a collection (MongoDB only). No-op if collection does not exist."""
-        if self.db is None:
-            raise RuntimeError("Database not connected")
-        await self.db[table].drop()
+        await self.drop_table(table)
+
+    async def tables(self) -> List[str]:
+        return await (await self._db()).list_collection_names()
+
+    async def table_exists(self, table: str) -> bool:
+        return table in await self.tables()
+
+    # Transactions ------------------------------------------------------------------
+    async def begin_transaction(self) -> None:
+        if self._tx.get() is not None:
+            raise RuntimeError("A transaction is already in progress")
+        session = (await self._client.get()).start_session()
+        await session.start_transaction()
+        self._tx.set((session, None))
+
+    async def commit(self) -> None:
+        session, _ = self._pop_tx()
+        try:
+            await session.commit_transaction()
+        finally:
+            await session.end_session()
+
+    async def rollback(self) -> None:
+        session, _ = self._pop_tx()
+        try:
+            await session.abort_transaction()
+        finally:
+            await session.end_session()

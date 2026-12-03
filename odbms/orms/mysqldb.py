@@ -1,282 +1,94 @@
-import logging
-import os
-from sys import exit
-from typing import Dict, List, Any, Optional, Union, Type, cast
-import asyncio
+"""MySQL backend built on aiomysql."""
+from contextlib import asynccontextmanager
+from typing import Any, List, Optional, Union
+
 import aiomysql
-from aiomysql import Pool, Connection, DictCursor
+from pymysql.constants import CLIENT
 
-from .base import ORM
-from ..query_utils import SQLIdentifier, QueryBuilder
+from .sql import LoopBoundPool, Result, SQLDatabase
 
-class MysqlDB(ORM):
-    _db: Optional[Connection] = None
-    _dbms: str = 'mysql'
-    _pool: Optional[Pool] = None
-    _loop: Optional[asyncio.AbstractEventLoop] = None
-    _transaction_conn: Optional[Connection] = None
 
-    @classmethod
-    def connect(cls, dbsettings: dict) -> None:
-        cls._loop = asyncio.new_event_loop()
-        asyncio.set_event_loop(cls._loop)
-        
-        try:
-            cls._pool = cls._loop.run_until_complete(aiomysql.create_pool(
-                host=dbsettings.get('host', 'localhost'),
-                port=dbsettings.get('port', 3306),
-                user=dbsettings['user'],
-                password=dbsettings['password'],
-                db=dbsettings.get('database'),
-                autocommit=True,
-                minsize=1,
-                maxsize=10
-            ))
-        except Exception as e:
-            if 'Unknown database' in str(e):
-                dbsettings = dbsettings.copy()
-                del dbsettings['database']
-                cls._pool = cls._loop.run_until_complete(aiomysql.create_pool(
-                    host=dbsettings.get('host', 'localhost'),
-                    port=dbsettings.get('port', 3306),
-                    user=dbsettings['user'],
-                    password=dbsettings['password'],
-                    autocommit=True,
-                    minsize=1,
-                    maxsize=10
-                ))
+class MysqlDB(SQLDatabase):
+    """MySQL database. Raw query() SQL uses `%s` / `%(name)s` placeholders."""
+
+    dbms = 'mysql'
+    unlimited = '18446744073709551615'
+
+    def __init__(self, **kwargs):
+        super().__init__(**kwargs)
+        self._pool = LoopBoundPool(self._create_pool, self._close_pool)
+
+    @staticmethod
+    async def _close_pool(pool) -> None:
+        pool.close()
+        await pool.wait_closed()
+
+    async def _create_pool(self):
+        c = self.config
+        return await aiomysql.create_pool(
+            host=c.get('host', 'localhost'), port=int(c.get('port') or 3306),
+            user=c.get('user') or c.get('username'), password=c.get('password') or '', db=c.get('database'),
+            minsize=c.get('min_size', 1), maxsize=c.get('max_size', 10), autocommit=True, charset='utf8mb4',
+            # FOUND_ROWS: UPDATE reports matched rows (like the other backends), not just changed ones.
+            client_flag=CLIENT.FOUND_ROWS, connect_timeout=c.get('connect_timeout', 10),
+            # Don't turn "table already exists"-style notes from IF [NOT] EXISTS DDL into Python warnings.
+            init_command='SET SESSION sql_notes = 0',
+        )
+
+    async def connect(self) -> None:
+        await self._pool.get()
+
+    async def disconnect(self) -> None:
+        await self._pool.close()
+
+    def _first_row(self, table: str, where: str) -> str:
+        return f'{where} LIMIT 1'
+
+    def _insert_defaults_sql(self, table: str) -> str:
+        return f'INSERT INTO {self.q(table)} () VALUES ()'
+
+    @asynccontextmanager
+    async def _connection(self):
+        pool = await self._pool.get()
+        async with pool.acquire() as conn:
+            yield conn
+
+    async def _run(self, conn: Any, sql: str, params: Any, many: bool) -> Result:
+        async with conn.cursor(aiomysql.DictCursor) as cur:
+            if many:
+                await cur.executemany(sql, params)
             else:
-                print(str(e))
-                exit(1)
-    
-    @classmethod
-    def disconnect(cls) -> None:
-        if cls._pool:
-            cls._pool.close()
-            if cls._loop:
-                cls._loop.run_until_complete(cls._pool.wait_closed())
-        if cls._loop:
-            cls._loop.close()
-            cls._loop = None
-    
-    @classmethod
-    async def begin_transaction(cls) -> Connection:
-        if cls._pool is None:
-            raise RuntimeError("Database not connected")
-        cls._transaction_conn = await cls._pool.acquire()
-        async with cls._transaction_conn.cursor() as cur:
-            await cur.execute("START TRANSACTION")
-        return cls._transaction_conn
-    
-    @classmethod
-    async def commit(cls) -> None:
-        if cls._transaction_conn:
-            async with cls._transaction_conn.cursor() as cur:
-                await cur.execute("COMMIT")
-            cls._pool.release(cls._transaction_conn)
-            cls._transaction_conn = None
-    
-    @classmethod
-    async def rollback(cls) -> None:
-        if cls._transaction_conn:
-            async with cls._transaction_conn.cursor() as cur:
-                await cur.execute("ROLLBACK")
-            cls._pool.release(cls._transaction_conn)
-            cls._transaction_conn = None
-    
-    @classmethod
-    def _run_sync(cls, coro):
-        if cls._loop is None or cls._loop.is_closed():
-            cls._loop = asyncio.new_event_loop()
-            asyncio.set_event_loop(cls._loop)
-        return cls._loop.run_until_complete(coro)
-    
-    @classmethod
-    def update(cls, table: str, filter: dict, data: dict) -> int:
-        return cls._run_sync(cls.update_async(table, filter, data))
-            
-    @classmethod
-    def remove(cls, table: str, filter: dict) -> int:
-        return cls._run_sync(cls.remove_async(table, filter))
+                await cur.execute(sql, params)
+            rows = list(await cur.fetchall()) if cur.description else None
+            return Result(rows, cur.rowcount, cur.lastrowid)
 
-    @classmethod
-    def sum(cls, table: str, column: str, filter: dict = {}) -> Union[int, float]:
-        return cls._run_sync(cls.sum_async(table, column, filter))
+    async def _begin(self, conn: Any) -> None:
+        await conn.begin()
 
-    @classmethod
-    async def insert_one(cls, table: str, data: dict) -> Union[str, int]:
-        if cls._pool is None:
-            raise RuntimeError("Database not connected")
+    async def _commit(self, conn: Any) -> None:
+        await conn.commit()
 
-        quoted_table = SQLIdentifier.quote_identifier(table, 'mysql')
-        columns = SQLIdentifier.quote_identifiers(list(data.keys()), 'mysql')
-        placeholders = ', '.join(['%s'] * len(data))
-        query = f'INSERT INTO {quoted_table} ({columns}) VALUES ({placeholders})'
+    async def _rollback(self, conn: Any) -> None:
+        await conn.rollback()
 
-        async with cls._pool.acquire() as conn:
-            async with conn.cursor(DictCursor) as cur:
-                await cur.execute(query, tuple(data.values()))
-                return cur.lastrowid or 0
+    async def create_index(self, table: str, columns: Union[str, List[str]], unique: bool = False,
+                           name: Optional[str] = None) -> None:
+        columns = [columns] if isinstance(columns, str) else list(columns)
+        name = name or f"{'uq' if unique else 'ix'}_{table}_{'_'.join(columns)}"
+        cols = ', '.join(self.q(c) for c in columns)
+        try:  # MySQL has no CREATE INDEX IF NOT EXISTS
+            await self._execute(f'CREATE {"UNIQUE " if unique else ""}INDEX {self.q(name)} ON {self.q(table)} ({cols})')
+        except aiomysql.OperationalError as exc:
+            if exc.args[0] != 1061:  # ER_DUP_KEYNAME
+                raise
 
-    @classmethod
-    async def find(
-        cls,
-        table: str,
-        filter: dict = {},
-        columns: list = ['*'],
-        skip: int = 0,
-        limit: Optional[int] = None,
-        **kwargs: Any,
-    ) -> List[Dict[str, Any]]:
-        if cls._pool is None:
-            raise RuntimeError("Database not connected")
+    async def tables(self) -> List[str]:
+        rows = await self.query(
+            'SELECT table_name AS name FROM information_schema.tables WHERE table_schema = DATABASE()')
+        return [r['name'] for r in rows]
 
-        quoted_table = SQLIdentifier.quote_identifier(table, 'mysql')
-        col_str = SQLIdentifier.quote_identifiers(columns, 'mysql') if columns != ['*'] else '*'
-        query = f'SELECT {col_str} FROM {quoted_table}'
-        params: list[Any] = list(filter.values()) if filter else []
-        
-        if filter:
-            conditions = ' AND '.join([f'{SQLIdentifier.quote_identifier(k, "mysql")} = %s' for k in filter.keys()])
-            query += f' WHERE {conditions}'
-        if limit is not None:
-            query += ' LIMIT %s OFFSET %s'
-            params.extend([int(limit), int(skip)])
-
-        async with cls._pool.acquire() as conn:
-            async with conn.cursor(DictCursor) as cur:
-                await cur.execute(query, tuple(params))
-                results = await cur.fetchall()
-                return [dict(row) for row in results]
-
-    @classmethod
-    async def find_one(cls, table: str, filter: dict = {}, columns: list = ['*']) -> Optional[Dict[str, Any]]:
-        if cls._pool is None:
-            raise RuntimeError("Database not connected")
-
-        quoted_table = SQLIdentifier.quote_identifier(table, 'mysql')
-        col_str = SQLIdentifier.quote_identifiers(columns, 'mysql') if columns != ['*'] else '*'
-        query = f'SELECT {col_str} FROM {quoted_table}'
-        
-        if filter:
-            conditions = ' AND '.join([f'{SQLIdentifier.quote_identifier(k, "mysql")} = %s' for k in filter.keys()])
-            query += f' WHERE {conditions}'
-        query += ' LIMIT 1'
-
-        async with cls._pool.acquire() as conn:
-            async with conn.cursor(DictCursor) as cur:
-                await cur.execute(query, tuple(filter.values()))
-                result = await cur.fetchone()
-                return dict(result) if result else None
-
-    @classmethod
-    async def update_async(cls, table: str, filter: dict, data: dict) -> int:
-        if cls._pool is None:
-            raise RuntimeError("Database not connected")
-
-        quoted_table = SQLIdentifier.quote_identifier(table, 'mysql')
-        set_clause = ', '.join([f"{SQLIdentifier.quote_identifier(k, 'mysql')} = %s" for k in data.keys()])
-        query = f'UPDATE {quoted_table} SET {set_clause}'
-        
-        params = list(data.values())
-        if filter:
-            conditions = ' AND '.join([f"{SQLIdentifier.quote_identifier(k, 'mysql')} = %s" for k in filter.keys()])
-            query += f' WHERE {conditions}'
-            params.extend(filter.values())
-
-        async with cls._pool.acquire() as conn:
-            async with conn.cursor() as cur:
-                await cur.execute(query, tuple(params))
-                return cur.rowcount
-
-    @classmethod
-    async def update_one(cls, table: str, filter: dict, data: dict) -> int:
-        if cls._pool is None:
-            raise RuntimeError("Database not connected")
-
-        quoted_table = SQLIdentifier.quote_identifier(table, 'mysql')
-        set_clause = ', '.join([f"{SQLIdentifier.quote_identifier(k, 'mysql')} = %s" for k in data.keys()])
-        query = f'UPDATE {quoted_table} SET {set_clause}'
-        
-        params = list(data.values())
-        if filter:
-            conditions = ' AND '.join([f"{SQLIdentifier.quote_identifier(k, 'mysql')} = %s" for k in filter.keys()])
-            query += f' WHERE {conditions}'
-            params.extend(filter.values())
-        query += ' LIMIT 1'
-
-        async with cls._pool.acquire() as conn:
-            async with conn.cursor() as cur:
-                await cur.execute(query, tuple(params))
-                return cur.rowcount
-
-    @classmethod
-    async def update_many(cls, table: str, filter: dict, data: dict) -> int:
-        return await cls.update_async(table, filter, data)
-
-    @classmethod
-    async def remove_async(cls, table: str, filter: dict) -> int:
-        if cls._pool is None:
-            raise RuntimeError("Database not connected")
-
-        quoted_table = SQLIdentifier.quote_identifier(table, 'mysql')
-        query = f'DELETE FROM {quoted_table}'
-        if filter:
-            conditions = ' AND '.join([f"{SQLIdentifier.quote_identifier(k, 'mysql')} = %s" for k in filter.keys()])
-            query += f' WHERE {conditions}'
-
-        async with cls._pool.acquire() as conn:
-            async with conn.cursor() as cur:
-                await cur.execute(query, tuple(filter.values()))
-                return cur.rowcount
-
-    @classmethod
-    async def delete_one(cls, table: str, filter: dict) -> int:
-        if cls._pool is None:
-            raise RuntimeError("Database not connected")
-
-        quoted_table = SQLIdentifier.quote_identifier(table, 'mysql')
-        query = f'DELETE FROM {quoted_table}'
-        if filter:
-            conditions = ' AND '.join([f"{SQLIdentifier.quote_identifier(k, 'mysql')} = %s" for k in filter.keys()])
-            query += f' WHERE {conditions}'
-        query += ' LIMIT 1'
-
-        async with cls._pool.acquire() as conn:
-            async with conn.cursor() as cur:
-                await cur.execute(query, tuple(filter.values()))
-                return cur.rowcount
-
-    @classmethod
-    async def delete_many(cls, table: str, filter: dict) -> int:
-        return await cls.remove_async(table, filter)
-
-    @classmethod
-    async def sum_async(cls, table: str, column: str, filter: dict = {}) -> Union[int, float]:
-        if cls._pool is None:
-            raise RuntimeError("Database not connected")
-
-        quoted_table = SQLIdentifier.quote_identifier(table, 'mysql')
-        quoted_column = SQLIdentifier.quote_identifier(column, 'mysql')
-        query = f'SELECT SUM({quoted_column}) as total FROM {quoted_table}'
-        if filter:
-            conditions = ' AND '.join([f'{SQLIdentifier.quote_identifier(k, "mysql")} = %s' for k in filter.keys()])
-            query += f' WHERE {conditions}'
-
-        async with cls._pool.acquire() as conn:
-            async with conn.cursor(DictCursor) as cur:
-                await cur.execute(query, tuple(filter.values()))
-                result = await cur.fetchone()
-                if result:
-                    total = result['total']
-                    return float(total) if total is not None else 0
-                return 0
-
-    @classmethod
-    async def query(cls, query: str, params: Optional[Dict[str, Any]] = None) -> Any:
-        if cls._pool is None:
-            raise RuntimeError("Database not connected")
-        async with cls._pool.acquire() as conn:
-            async with conn.cursor() as cur:
-                await cur.execute(query, params or {})
-                return cur
+    async def columns(self, table: str) -> List[str]:
+        rows = await self.query(
+            'SELECT column_name AS name FROM information_schema.columns '
+            'WHERE table_schema = DATABASE() AND table_name = %s ORDER BY ordinal_position', [table])
+        return [r['name'] for r in rows]

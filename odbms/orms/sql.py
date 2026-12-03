@@ -1,0 +1,432 @@
+"""Shared implementation for the SQL backends (SQLite, PostgreSQL, MySQL).
+
+Builder methods always emit `%s` placeholders; each backend converts them to its own style
+in _prepare(). Raw SQL passed to query() is sent to the driver untouched.
+"""
+import asyncio
+import json
+import threading
+from dataclasses import dataclass
+from datetime import date, datetime
+from decimal import Decimal
+from enum import Enum
+from typing import Any, Dict, List, Optional, Tuple, Union
+
+from bson import ObjectId
+from pydantic import BaseModel
+
+from ..database import Conditions, Database, Sort, normalize_sort
+from ..query_utils import SQLIdentifier
+
+_COMPARISONS = {'$eq': '=', '$lt': '<', '$lte': '<=', '$gt': '>', '$gte': '>='}
+
+
+def json_default(value: Any) -> Any:
+    """json.dumps fallback for the types models commonly hold."""
+    if isinstance(value, (datetime, date)):
+        return value.isoformat()
+    if isinstance(value, (Decimal, ObjectId)):
+        return str(value)
+    if isinstance(value, Enum):
+        return value.value
+    if isinstance(value, BaseModel):
+        return value.model_dump(mode='json')
+    if isinstance(value, (set, frozenset)):
+        return list(value)
+    raise TypeError(f"Object of type {type(value).__name__} is not JSON serializable")
+
+
+def to_number(value: Any) -> Union[int, float]:
+    if value is None:
+        return 0
+    if isinstance(value, Decimal):
+        return int(value) if value == value.to_integral_value() else float(value)
+    return value
+
+
+@dataclass
+class Result:
+    rows: Optional[List[Dict[str, Any]]]
+    rowcount: int
+    lastrowid: Any = None
+
+
+class SQLDatabase(Database):
+    """Common SQL logic. Subclasses provide the driver-specific hooks at the bottom."""
+
+    regex_operator = 'REGEXP'
+
+    def q(self, identifier: str) -> str:
+        return SQLIdentifier.quote_identifier(identifier, self.dbms)
+
+    def adapt(self, value: Any) -> Any:
+        """Convert a Python value into something the driver can bind."""
+        if isinstance(value, Enum):
+            value = value.value
+        if isinstance(value, ObjectId):
+            return str(value)
+        if isinstance(value, BaseModel):
+            value = value.model_dump(mode='json')
+        if isinstance(value, (dict, list, tuple, set, frozenset)):
+            return json.dumps(value, default=json_default)
+        return value
+
+    # WHERE / ORDER BY / LIMIT builders ---------------------------------------------
+    def where(self, conditions: Conditions) -> Tuple[str, List[Any]]:
+        if not conditions:
+            return '', []
+        sql, params = self._where_and(conditions)
+        return f' WHERE {sql}', params
+
+    def _where_and(self, conditions: Dict[str, Any]) -> Tuple[str, List[Any]]:
+        parts: List[str] = []
+        params: List[Any] = []
+        for key, value in conditions.items():
+            if key in ('$or', '$and', '$nor'):
+                if not isinstance(value, (list, tuple)) or not value:
+                    raise ValueError(f"{key} expects a non-empty list of conditions")
+                subs = [self._where_and(c) for c in value]
+                if key == '$nor':
+                    # NOT(NULL) is NULL, which would drop rows MongoDB's $nor keeps; treat unknown as false.
+                    parts.append(' AND '.join(f'NOT COALESCE(({s}), FALSE)' for s, _ in subs))
+                else:
+                    joined = (' AND ' if key == '$and' else ' OR ').join(f'({s})' for s, _ in subs)
+                    parts.append(f'({joined})')
+                for _, p in subs:
+                    params.extend(p)
+                continue
+            if key.startswith('$'):
+                raise ValueError(f"Unsupported top-level operator: {key}")
+            column = self.q('id' if key == '_id' else key)
+            if isinstance(value, dict) and value and all(str(k).startswith('$') for k in value):
+                items = value.items()
+            else:
+                items = [('$eq', value)]
+            for op, operand in items:
+                sql, p = self._operator(column, op, operand)
+                parts.append(sql)
+                params.extend(p)
+        return ' AND '.join(parts) or '1=1', params
+
+    def _operator(self, col: str, op: str, value: Any) -> Tuple[str, List[Any]]:
+        if op == '$eq':
+            if value is None:
+                return f'{col} IS NULL', []
+            return f'{col} = %s', [self.adapt(value)]
+        if op == '$ne':
+            if value is None:
+                return f'{col} IS NOT NULL', []
+            # MongoDB's $ne also matches missing/null values; mirror that.
+            return f'({col} <> %s OR {col} IS NULL)', [self.adapt(value)]
+        if op in _COMPARISONS:
+            return f'{col} {_COMPARISONS[op]} %s', [self.adapt(value)]
+        if op in ('$in', '$nin'):
+            if isinstance(value, (str, bytes, dict)) or not hasattr(value, '__iter__'):
+                raise TypeError(f"{op} expects a list of values, got {type(value).__name__}")
+            values = list(value)
+            has_null = any(v is None for v in values)
+            values = [v for v in values if v is not None]
+            marks = ', '.join(['%s'] * len(values))
+            params = [self.adapt(v) for v in values]
+            # SQL's IN never matches NULL; MongoDB's $in: [None] matches missing/null values.
+            if op == '$in':
+                parts = ([f'{col} IN ({marks})'] if values else []) + ([f'{col} IS NULL'] if has_null else [])
+                return (f'({" OR ".join(parts)})' if parts else '1=0'), params
+            if has_null:
+                return (f'({col} IS NOT NULL AND {col} NOT IN ({marks}))' if values else f'{col} IS NOT NULL'), params
+            return (f'({col} NOT IN ({marks}) OR {col} IS NULL)' if values else '1=1'), params
+        if op == '$exists':
+            return f'{col} IS {"NOT " if value else ""}NULL', []
+        if op == '$like':
+            return f'{col} LIKE %s', [value]
+        if op == '$ilike':
+            return f'LOWER({col}) LIKE LOWER(%s)', [value]
+        if op == '$regex':
+            return f'{col} {self.regex_operator} %s', [value]
+        raise ValueError(f"Unsupported operator: {op}")
+
+    def order_by(self, sort: Sort) -> str:
+        pairs = normalize_sort(sort)
+        if not pairs:
+            return ''
+        return ' ORDER BY ' + ', '.join(f'{self.q(f)} {"ASC" if d == 1 else "DESC"}' for f, d in pairs)
+
+    unlimited = 'ALL'  # what goes after LIMIT when only OFFSET is wanted
+
+    def limit_offset(self, limit: Optional[int], skip: int) -> str:
+        if limit is None and not skip:
+            return ''
+        sql = f' LIMIT {int(limit) if limit is not None else self.unlimited}'
+        return sql + (f' OFFSET {int(skip)}' if skip else '')
+
+    def columns_sql(self, projection: Optional[List[str]]) -> str:
+        return ', '.join(self.q(c) for c in projection) if projection else '*'
+
+    # Execution ---------------------------------------------------------------------
+    async def _execute(self, sql: str, params: Any = None, many: bool = False, raw: bool = False) -> Result:
+        if not raw:
+            sql = self._prepare(sql)
+        if isinstance(params, list) and not many:
+            params = tuple(params)
+        tx = self._tx.get()
+        if tx is not None:
+            # Tasks spawned inside a transaction inherit it; one statement at a time on its connection.
+            async with tx[2]:
+                return await self._run(tx[0], sql, params or None, many)
+        async with self._connection() as conn:
+            return await self._run(conn, sql, params or None, many)
+
+    async def query(self, query: str, params: Any = None) -> Any:
+        """Run raw SQL with the driver's own placeholder style.
+
+        Returns a list of row dicts for statements that produce rows, otherwise the affected row count.
+        """
+        result = await self._execute(query, params, raw=True)
+        return result.rows if result.rows is not None else result.rowcount
+
+    # CRUD --------------------------------------------------------------------------
+    async def find(self, table: str, conditions: Conditions = None, skip: int = 0, limit: Optional[int] = None,
+                   sort: Sort = None, projection: Optional[List[str]] = None) -> List[Dict[str, Any]]:
+        where, params = self.where(conditions)
+        sql = (f'SELECT {self.columns_sql(projection)} FROM {self.q(table)}{where}'
+               f'{self.order_by(sort)}{self.limit_offset(limit, skip)}')
+        return (await self._execute(sql, params)).rows or []
+
+    async def find_one(self, table: str, conditions: Conditions = None, projection: Optional[List[str]] = None,
+                       sort: Sort = None) -> Optional[Dict[str, Any]]:
+        rows = await self.find(table, conditions, limit=1, sort=sort, projection=projection)
+        return rows[0] if rows else None
+
+    async def insert_one(self, table: str, data: Dict[str, Any]) -> Any:
+        data = dict(data)
+        if data.get('id') is None:
+            data.pop('id', None)
+        if data:
+            cols = ', '.join(self.q(k) for k in data)
+            marks = ', '.join(['%s'] * len(data))
+            sql = f'INSERT INTO {self.q(table)} ({cols}) VALUES ({marks})'
+        else:
+            sql = self._insert_defaults_sql(table)
+        return await self._insert(sql, [self.adapt(v) for v in data.values()], data)
+
+    async def _insert(self, sql: str, params: List[Any], data: Dict[str, Any]) -> Any:
+        result = await self._execute(sql, params)
+        return data['id'] if 'id' in data else result.lastrowid
+
+    def _insert_defaults_sql(self, table: str) -> str:
+        return f'INSERT INTO {self.q(table)} DEFAULT VALUES'
+
+    async def insert_many(self, table: str, data: List[Dict[str, Any]]) -> List[Any]:
+        # ponytail: one INSERT per row inside a transaction so every id comes back on every backend;
+        # switch to multi-row INSERT ... RETURNING if bulk-load speed ever matters.
+        if not data:
+            return []
+        async with self.transaction():
+            return [await self.insert_one(table, row) for row in data]
+
+    async def _update(self, table: str, conditions: Conditions, data: Dict[str, Any], upsert: bool, one: bool) -> int:
+        data = {k: v for k, v in data.items() if k not in ('id', '_id')}
+        if not data:
+            raise ValueError("No data to update")
+        sets = ', '.join(f'{self.q(k)} = %s' for k in data)
+        where, where_params = self.where(conditions)
+        sql = f'UPDATE {self.q(table)} SET {sets}' + (self._one_row(table, conditions, where) if one else where)
+        count = (await self._execute(sql, [self.adapt(v) for v in data.values()] + where_params)).rowcount
+        # ponytail: update-then-insert, so two concurrent upserts with the same filter can both insert.
+        # Back the filter with a unique index if that matters (the insert then fails instead).
+        if count == 0 and upsert:
+            await self.insert_one(table, {**_equalities(conditions), **data})
+        return count
+
+    async def update_one(self, table: str, conditions: Conditions, data: Dict[str, Any], upsert: bool = False) -> int:
+        return await self._update(table, conditions, data, upsert, one=True)
+
+    async def update_many(self, table: str, conditions: Conditions, data: Dict[str, Any], upsert: bool = False) -> int:
+        return await self._update(table, conditions, data, upsert, one=False)
+
+    async def delete_one(self, table: str, conditions: Conditions) -> int:
+        where, params = self.where(conditions)
+        sql = f'DELETE FROM {self.q(table)}' + self._one_row(table, conditions, where)
+        return (await self._execute(sql, params)).rowcount
+
+    async def delete_many(self, table: str, conditions: Conditions) -> int:
+        where, params = self.where(conditions)
+        return (await self._execute(f'DELETE FROM {self.q(table)}{where}', params)).rowcount
+
+    async def count(self, table: str, conditions: Conditions = None) -> int:
+        where, params = self.where(conditions)
+        rows = (await self._execute(f'SELECT COUNT(*) AS n FROM {self.q(table)}{where}', params)).rows
+        return int(rows[0]['n']) if rows else 0
+
+    async def sum(self, table: str, column: str, conditions: Conditions = None) -> Union[int, float]:
+        where, params = self.where(conditions)
+        sql = f'SELECT SUM({self.q(column)}) AS total FROM {self.q(table)}{where}'
+        rows = (await self._execute(sql, params)).rows
+        return to_number(rows[0]['total']) if rows else 0
+
+    # Schema ------------------------------------------------------------------------
+    async def drop_table(self, table: str) -> None:
+        await self._execute(f'DROP TABLE IF EXISTS {self.q(table)}')
+
+    async def create_index(self, table: str, columns: Union[str, List[str]], unique: bool = False,
+                           name: Optional[str] = None) -> None:
+        columns = [columns] if isinstance(columns, str) else list(columns)
+        name = name or f"{'uq' if unique else 'ix'}_{table}_{'_'.join(columns)}"
+        cols = ', '.join(self.q(c) for c in columns)
+        await self._execute(
+            f'CREATE {"UNIQUE " if unique else ""}INDEX IF NOT EXISTS {self.q(name)} ON {self.q(table)} ({cols})')
+
+    async def table_exists(self, table: str) -> bool:
+        return table in await self.tables()
+
+    async def tables(self) -> List[str]:
+        raise NotImplementedError
+
+    async def columns(self, table: str) -> List[str]:
+        raise NotImplementedError
+
+    # Transactions ------------------------------------------------------------------
+    async def begin_transaction(self) -> None:
+        if self._tx.get() is not None:
+            raise RuntimeError("A transaction is already in progress")
+        cm = self._connection()
+        conn = await cm.__aenter__()
+        try:
+            await self._begin(conn)
+        except BaseException as exc:
+            await cm.__aexit__(type(exc), exc, exc.__traceback__)
+            raise
+        self._tx.set((conn, cm, asyncio.Lock()))
+
+    async def commit(self) -> None:
+        conn, cm, _ = self._pop_tx()
+        try:
+            await self._commit(conn)
+        finally:
+            await cm.__aexit__(None, None, None)
+
+    async def rollback(self) -> None:
+        conn, cm, _ = self._pop_tx()
+        try:
+            await self._rollback(conn)
+        finally:
+            await cm.__aexit__(None, None, None)
+
+    def _one_row(self, table: str, conditions: Conditions, where: str) -> str:
+        # An id lookup hits at most one row through the primary key: no row-limiting subquery needed
+        # (and on PostgreSQL that also avoids ctid lookups missing rows a concurrent update moved).
+        ids = [v for k, v in (conditions or {}).items() if k in ('id', '_id')]
+        if ids and ids[0] is not None and not isinstance(ids[0], dict):
+            return where
+        return self._first_row(table, where)
+
+    # Driver hooks ------------------------------------------------------------------
+    def _prepare(self, sql: str) -> str:
+        """Convert builder placeholders (%s) to the driver's style."""
+        return sql
+
+    def _first_row(self, table: str, where: str) -> str:
+        """WHERE clause restricting an UPDATE/DELETE to the first matching row."""
+        raise NotImplementedError
+
+    def _connection(self):
+        """Async context manager yielding a driver connection."""
+        raise NotImplementedError
+
+    async def _run(self, conn: Any, sql: str, params: Any, many: bool) -> Result:
+        raise NotImplementedError
+
+    async def _begin(self, conn: Any) -> None:
+        raise NotImplementedError
+
+    async def _commit(self, conn: Any) -> None:
+        raise NotImplementedError
+
+    async def _rollback(self, conn: Any) -> None:
+        raise NotImplementedError
+
+
+class LoopBoundPool:
+    """Creates a driver pool lazily, once per running event loop, and closes it with that loop.
+
+    Async pools are tied to the loop they were created on. Creating them on first use means
+    DBMS.initialize() can be called from sync code, and code that calls asyncio.run() several
+    times (or pytest-asyncio's per-test loops) keeps working. Each loop (so each thread running
+    its own loop) gets its own pool. A suspended async generator is registered with the loop;
+    asyncio.run()/Runner close it at shutdown, which closes the pool while the loop can still run
+    the cleanup.
+
+    ponytail: every asyncio.run() therefore opens and closes a fresh pool, which is what the sync
+    wrappers (Model.create_table() outside a loop, ...) pay per call. Keep one long-lived loop for
+    hot paths.
+    """
+
+    def __init__(self, factory, closer):
+        self._factory = factory
+        self._closer = closer
+        self._pools: Dict[asyncio.AbstractEventLoop, Tuple[asyncio.Future, Any]] = {}
+        self._lock = threading.Lock()
+
+    async def get(self):
+        loop = asyncio.get_running_loop()
+        with self._lock:
+            entry = self._pools.get(loop)
+            created = entry is None
+            if created:
+                task = loop.create_task(self._factory())
+                entry = self._pools[loop] = (task, self._close_with_loop(loop, task))
+        task, guard = entry
+        if created:
+            await guard.__anext__()  # registers the generator with the loop; doesn't suspend
+        try:
+            return await asyncio.shield(task)
+        except BaseException:
+            # Creation failed (or was cancelled): forget it so the next call retries. A caller
+            # cancelled while waiting on a healthy pool must not close it for everyone else.
+            if task.done() and (task.cancelled() or task.exception() is not None):
+                with self._lock:
+                    if self._pools.get(loop, (None,))[0] is task:
+                        del self._pools[loop]
+                await guard.aclose()
+            raise
+
+    async def _close_with_loop(self, loop: asyncio.AbstractEventLoop, task: asyncio.Future):
+        try:
+            yield
+        finally:
+            with self._lock:
+                if self._pools.get(loop, (None,))[0] is task:
+                    del self._pools[loop]
+            if task.done() and not task.cancelled() and task.exception() is None:
+                await self._closer(task.result())
+
+    async def close(self) -> None:
+        """Close every pool: directly for the current loop, via call_soon_threadsafe for loops
+        still running in other threads. Pools of loops that already shut down were closed then."""
+        current = asyncio.get_running_loop()
+        with self._lock:
+            entries = list(self._pools.items())
+            self._pools.clear()
+        for loop, (_, guard) in entries:
+            if loop is current:
+                await guard.aclose()
+            elif loop.is_running():
+                asyncio.run_coroutine_threadsafe(_aclose(guard), loop)
+
+
+async def _aclose(agen) -> None:
+    await agen.aclose()
+
+
+def _equalities(conditions: Conditions) -> Dict[str, Any]:
+    """Plain field=value pairs from a filter, used as the base row for upserts."""
+    out = {}
+    for key, value in (conditions or {}).items():
+        if key.startswith('$'):
+            continue
+        if isinstance(value, dict) and value and all(str(k).startswith('$') for k in value):
+            if '$eq' in value:
+                out[key] = value['$eq']
+            continue
+        out['id' if key == '_id' else key] = value
+    return out

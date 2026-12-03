@@ -1,104 +1,95 @@
 import asyncio
-from pathlib import Path
-from .database import Database
+from typing import Any, Optional, Union
+
 from .orms.mongodb import MongoDB
 from .orms.mysqldb import MysqlDB
-from .orms.sqlitedb import SQLiteDB
-from typing import Optional, Type, Union
 from .orms.postgresqldb import PostgresqlDB
+from .orms.sqlitedb import SQLiteDB
+
+SUPPORTED = ('sqlite', 'postgresql', 'mysql', 'mongodb')
+
 
 class DBMS:
+    """Holds the active database connection used by every Model."""
+
     Database: Optional[Union[MongoDB, SQLiteDB, PostgresqlDB, MysqlDB]] = None
     _initialized: bool = False
-    
+
     @classmethod
-    async def initialize_async(cls, dbms: str, host: str = 'localhost', port: Optional[int] = None, 
-              username: Optional[str] = None, password: Optional[str] = None, 
-              database: str = 'runit') -> None:
-        if dbms == 'mongodb':
-            cls.Database = MongoDB(
-                host=host,
-                port=port or 27017,
-                database=database
-            )
-            cls.Database.connect()
-            cls.Database.dbms = 'mongodb'
-        elif dbms == 'sqlite':
-            database_path = Path(database)
-            database_path.parent.mkdir(parents=True, exist_ok=True)
-            cls.Database = SQLiteDB(database=database_path)
-            cls.Database.connect()
-            cls.Database.dbms = 'sqlite'
+    def initialize(cls, dbms: str, host: str = 'localhost', port: Optional[int] = None,
+                   username: Optional[str] = None, password: Optional[str] = None,
+                   database: str = 'runit', **options: Any) -> None:
+        """Configure the database. Safe to call from sync or async code.
+
+        Server connections are opened lazily on first use, inside whichever event loop runs
+        the query. Use initialize_async() to connect immediately and fail fast.
+        Extra options: min_size, max_size, connect_timeout; for MongoDB, options={...}
+        is passed to AsyncMongoClient.
+        """
+        if dbms == 'sqlite':
+            db = SQLiteDB(database=database, **options)
         elif dbms == 'postgresql':
-            cls.Database = PostgresqlDB()
-            dbsettings = {
-                'host': host,
-                'port': port or 5432,
-                'database': database,
-                'user': username,
-                'password': password
-            }
-            await cls.Database.connect(dbsettings=dbsettings)
-            cls.Database.dbms = 'postgresql'
+            db = PostgresqlDB(host=host, port=port or 5432, user=username, password=password,
+                              database=database, **options)
         elif dbms == 'mysql':
-            cls.Database = MysqlDB()
-            dbsettings = {
-                'host': host,
-                'port': port or 3306,
-                'database': database,
-                'user': username,
-                'password': password
-            }
-            cls.Database.connect(dbsettings=dbsettings)
-            cls.Database.dbms = 'mysql'
+            db = MysqlDB(host=host, port=port or 3306, user=username, password=password,
+                         database=database, **options)
+        elif dbms == 'mongodb':
+            db = MongoDB(host=host, port=port or 27017, username=username, password=password,
+                         database=database, **options)
         else:
-            raise ValueError(f"Unsupported database type: {dbms}")
+            raise ValueError(f"Unsupported database type: {dbms!r}. Use one of {', '.join(SUPPORTED)}")
+        old, cls.Database = cls.Database, db
+        if old is not None:
+            cls._close_later(old)
         cls._initialized = True
 
     @classmethod
-    def initialize(cls, dbms: str, host: str = 'localhost', port: Optional[int] = None, 
-                   username: Optional[str] = None, password: Optional[str] = None, 
-                   database: str = 'runit') -> None:
+    async def initialize_async(cls, dbms: str, host: str = 'localhost', port: Optional[int] = None,
+                               username: Optional[str] = None, password: Optional[str] = None,
+                               database: str = 'runit', **options: Any) -> None:
+        """Configure the database and connect now, raising if the server can't be reached."""
+        cls.initialize(dbms, host, port, username, password, database, **options)
         try:
-            loop = asyncio.get_running_loop()
-        except RuntimeError:
-            loop = None
-        
-        if loop and loop.is_running():
-            import warnings
-            warnings.warn(
-                "initialize() called from async context. Use initialize_async() instead.",
-                RuntimeWarning
-            )
-            asyncio.create_task(cls.initialize_async(dbms, host, port, username, password, database))
-            return
-        
-        asyncio.run(cls.initialize_async(dbms, host, port, username, password, database))
-    
+            await cls.Database.connect()
+        except BaseException:
+            try:
+                await cls.Database.disconnect()  # don't leak a half-open client/pool
+            finally:
+                cls.Database, cls._initialized = None, False
+            raise
+
     @classmethod
     async def disconnect_async(cls) -> None:
-        if cls.Database:
-            if hasattr(cls.Database, 'disconnect'):
-                if asyncio.iscoroutinefunction(cls.Database.disconnect):
-                    await cls.Database.disconnect()
-                else:
-                    cls.Database.disconnect()
-            cls.Database = None
-            cls._initialized = False
-    
+        if cls.Database is not None:
+            await cls.Database.disconnect()
+        cls.Database = None
+        cls._initialized = False
+
     @classmethod
     def disconnect(cls) -> None:
+        """Sync disconnect. Inside a running event loop, await disconnect_async() instead."""
         try:
-            loop = asyncio.get_running_loop()
+            asyncio.get_running_loop()
         except RuntimeError:
-            loop = None
-        
-        if loop and loop.is_running():
-            asyncio.create_task(cls.disconnect_async())
+            asyncio.run(cls.disconnect_async())
             return
-        
-        asyncio.run(cls.disconnect_async())
-    
+        raise RuntimeError("DBMS.disconnect() called inside an event loop; use 'await DBMS.disconnect_async()'")
+
+    _closing: set = set()
+
+    @classmethod
+    def _close_later(cls, old: Any) -> None:
+        """Close a replaced database: now from sync code, as a task inside a running loop."""
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:
+            asyncio.run(old.disconnect())
+            return
+        task = asyncio.ensure_future(old.disconnect())
+        cls._closing.add(task)  # keep a reference until it finishes
+        task.add_done_callback(cls._closing.discard)
+
     @classmethod
     def is_connected(cls) -> bool:
         return cls._initialized and cls.Database is not None

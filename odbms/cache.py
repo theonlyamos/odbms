@@ -1,126 +1,139 @@
+"""Small in-process TTL/LRU cache for query results."""
+import hashlib
+import inspect
+import json
+import re
 import threading
 import time
-import hashlib
-import json
-from typing import Dict, Any, Optional, Tuple, Callable, List
-from functools import wraps
 from collections import OrderedDict
+from functools import wraps
+from typing import Any, Callable, Dict, List, Optional, Tuple
+
+_MISS = object()
 
 
 class QueryCache:
-    _instance = None
+    """Process-wide singleton: QueryCache() always returns the same cache."""
+
+    _instance: Optional['QueryCache'] = None
     _lock = threading.Lock()
-    
+
     def __new__(cls):
         if cls._instance is None:
             with cls._lock:
                 if cls._instance is None:
-                    cls._instance = super().__new__(cls)
+                    instance = super().__new__(cls)
+                    # key -> (result, stored_at, ttl, query text, objects kept alive)
+                    instance._cache: 'OrderedDict[str, Tuple[Any, float, float, str]]' = OrderedDict()
+                    instance._cache_lock = threading.RLock()
+                    instance._default_ttl = 300.0
+                    instance._max_size = 1000
+                    cls._instance = instance
         return cls._instance
-    
-    def __init__(self):
-        if not hasattr(self, 'initialized'):
-            self._cache: OrderedDict[str, Tuple[Any, float, float]] = OrderedDict()
-            self._cache_lock = threading.RLock()
-            self._default_ttl = 300.0
-            self._max_size = 1000
-            self.initialized = True
-    
-    def _generate_key(self, query: str, params: tuple = ()) -> str:
-        key_data = f"{query}:{json.dumps(params, sort_keys=True, default=str)}"
-        return hashlib.md5(key_data.encode()).hexdigest()
-    
-    def get(self, query: str, params: tuple = ()) -> Optional[Any]:
+
+    @staticmethod
+    def _generate_key(query: str, params: Any = ()) -> str:
+        data = f"{query}:{json.dumps(params, sort_keys=True, default=str)}"
+        return hashlib.sha256(data.encode()).hexdigest()
+
+    def _lookup(self, query: str, params: Any = ()) -> Any:
         with self._cache_lock:
             key = self._generate_key(query, params)
-            if key in self._cache:
-                result, timestamp, ttl = self._cache[key]
-                if time.time() - timestamp < ttl:
-                    self._cache.move_to_end(key)
-                    return result
-                del self._cache[key]
-        return None
-    
-    def set(self, query: str, params: tuple, result: Any, ttl: Optional[float] = None) -> None:
+            entry = self._cache.get(key)
+            if entry is None:
+                return _MISS
+            result, stored_at, ttl = entry[:3]
+            if time.monotonic() - stored_at < ttl:
+                self._cache.move_to_end(key)
+                return result
+            del self._cache[key]
+            return _MISS
+
+    def get(self, query: str, params: Any = ()) -> Optional[Any]:
+        """Cached result, or None if missing/expired."""
+        result = self._lookup(query, params)
+        return None if result is _MISS else result
+
+    def set(self, query: str, params: Any, result: Any, ttl: Optional[float] = None, _keep: Any = None) -> None:
         with self._cache_lock:
             key = self._generate_key(query, params)
+            self._cache.pop(key, None)
             while len(self._cache) >= self._max_size:
                 self._cache.popitem(last=False)
-            self._cache[key] = (result, time.time(), ttl or self._default_ttl)
-    
-    def invalidate(self, table: str) -> None:
+            # _keep: objects the key refers to by id(); holding them stops the id being reused while cached.
+            self._cache[key] = (result, time.monotonic(), self._default_ttl if ttl is None else ttl, query, _keep)
+
+    def invalidate(self, table: str) -> int:
+        """Drop entries whose query mentions table (as a whole word). Returns how many were dropped."""
+        pattern = re.compile(rf'(?<![\w]){re.escape(table)}(?![\w])', re.IGNORECASE)
         with self._cache_lock:
-            keys_to_remove = [
-                k for k in self._cache.keys() 
-                if table.lower() in k.lower()
-            ]
-            for key in keys_to_remove:
+            stale = [k for k, entry in self._cache.items() if pattern.search(entry[3])]
+            for key in stale:
                 del self._cache[key]
-    
+            return len(stale)
+
     def clear(self) -> None:
         with self._cache_lock:
             self._cache.clear()
-    
+
+    def configure(self, max_size: Optional[int] = None, default_ttl: Optional[float] = None) -> None:
+        with self._cache_lock:
+            if max_size is not None:
+                self._max_size = max_size
+            if default_ttl is not None:
+                self._default_ttl = default_ttl
+
     def get_stats(self) -> Dict[str, Any]:
         with self._cache_lock:
-            return {
-                'size': len(self._cache),
-                'max_size': self._max_size,
-                'default_ttl': self._default_ttl
-            }
+            return {'size': len(self._cache), 'max_size': self._max_size, 'default_ttl': self._default_ttl}
 
 
 def cached_query(ttl: Optional[float] = None, skip_tables: Optional[List[str]] = None):
-    skip_tables = skip_tables or []
-    
+    """Cache a function's results by its arguments, sync or async.
+
+    The cache key text is "<function> <table>" where table is the `table` keyword or the first
+    string argument after self/cls, so QueryCache().invalidate(table) clears it. Calls for a table
+    in skip_tables are never cached.
+    """
+    skip = {t.lower() for t in (skip_tables or [])}
+
     def decorator(func: Callable) -> Callable:
         cache = QueryCache()
-        
-        @wraps(func)
-        async def async_wrapper(*args, **kwargs):
-            table = args[1] if len(args) > 1 else kwargs.get('table', '')
-            if table.lower() in [t.lower() for t in skip_tables]:
-                return await func(*args, **kwargs)
-            
-            query_part = kwargs.get('query', '')
-            params_part = args[2] if len(args) > 2 else kwargs.get('params', ())
-            
-            if query_part:
-                cached = cache.get(query_part, params_part if isinstance(params_part, tuple) else ())
-                if cached is not None:
-                    return cached
-            
-            result = await func(*args, **kwargs)
-            
-            if query_part:
-                cache.set(query_part, params_part if isinstance(params_part, tuple) else (), result, ttl)
-            
-            return result
-        
+
+        def key_parts(args: tuple, kwargs: dict) -> Tuple[Optional[str], str, Any, list]:
+            table = kwargs.get('table')
+            if table is None:
+                table = next((a for a in args if isinstance(a, str)), None)
+            text = f"{func.__module__}.{func.__qualname__} {table or ''}"
+            # Other objects (e.g. self) key by identity; the entry keeps them alive so the id can't be reused.
+            plain = (str, int, float, bool, type(None), list, tuple, dict)
+            objects = [a for a in args if not isinstance(a, plain)]
+            params = [a if isinstance(a, plain) else f'{type(a).__qualname__}@{id(a)}' for a in args]
+            return table, text, [params, kwargs], objects
+
+        if inspect.iscoroutinefunction(func):
+            @wraps(func)
+            async def async_wrapper(*args, **kwargs):
+                table, text, params, objects = key_parts(args, kwargs)
+                if table and table.lower() in skip:
+                    return await func(*args, **kwargs)
+                result = cache._lookup(text, params)
+                if result is _MISS:
+                    result = await func(*args, **kwargs)
+                    cache.set(text, params, result, ttl, _keep=objects)
+                return result
+            return async_wrapper
+
         @wraps(func)
         def sync_wrapper(*args, **kwargs):
-            table = args[1] if len(args) > 1 else kwargs.get('table', '')
-            if table.lower() in [t.lower() for t in skip_tables]:
+            table, text, params, objects = key_parts(args, kwargs)
+            if table and table.lower() in skip:
                 return func(*args, **kwargs)
-            
-            query_part = kwargs.get('query', '')
-            params_part = args[2] if len(args) > 2 else kwargs.get('params', ())
-            
-            if query_part:
-                cached = cache.get(query_part, params_part if isinstance(params_part, tuple) else ())
-                if cached is not None:
-                    return cached
-            
-            result = func(*args, **kwargs)
-            
-            if query_part:
-                cache.set(query_part, params_part if isinstance(params_part, tuple) else (), result, ttl)
-            
+            result = cache._lookup(text, params)
+            if result is _MISS:
+                result = func(*args, **kwargs)
+                cache.set(text, params, result, ttl, _keep=objects)
             return result
-        
-        import asyncio
-        if asyncio.iscoroutinefunction(func):
-            return async_wrapper
         return sync_wrapper
-    
+
     return decorator

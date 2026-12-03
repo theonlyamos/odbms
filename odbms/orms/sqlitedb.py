@@ -1,257 +1,128 @@
-from datetime import datetime
-import sqlite3
-from typing import Optional, Dict, Any, List, Union
+"""SQLite backend built on the standard library's sqlite3."""
 import asyncio
+import re
+import sqlite3
+import threading
+import weakref
 from concurrent.futures import ThreadPoolExecutor
-from ..dbms import Database
-from ..query_utils import SQLIdentifier, QueryBuilder
+from contextlib import asynccontextmanager
+from datetime import date, datetime
+from decimal import Decimal
+from pathlib import Path
+from typing import Any, List
 
-class SQLiteDB(Database):
-    
-    def __init__(self, **kwargs):
-        super().__init__(**kwargs)
-        self.dbms = 'sqlite'
-        self._connection = None
-        self._cursor = None
-        self._executor = ThreadPoolExecutor(max_workers=4)
-        self._loop = None
-        self._uri = 'file::memory:?cache=shared'
-        self._transaction_conn = None
-    
-    def connect(self):
-        if self._connection is None:
-            self._connection = sqlite3.connect(
-                self._uri if self.config.get('database', ':memory:') == ':memory:' else self.config['database'],
-                uri=True,
-                check_same_thread=False
-            )
-            self._connection.row_factory = sqlite3.Row
-            self._cursor = self._connection.cursor()
-    
-    def disconnect(self):
-        if self._cursor:
-            self._cursor.close()
-        if self._connection:
-            self._connection.close()
-            self._connection = None
-            self._cursor = None
-        if self._executor:
-            self._executor.shutdown(wait=False)
-            self._executor = None
-        self._loop = None
-    
-    def begin_transaction(self):
-        if self._connection:
-            self._transaction_conn = self._connection
-            self._transaction_conn.execute("BEGIN")
-        return self._transaction_conn
-    
-    def commit(self):
-        if self._transaction_conn:
-            self._transaction_conn.commit()
-            self._transaction_conn = None
-    
-    def rollback(self):
-        if self._transaction_conn:
-            self._transaction_conn.rollback()
-            self._transaction_conn = None
-    
-    async def _ensure_loop(self):
-        if self._loop is None or self._loop.is_closed():
-            self._loop = asyncio.get_running_loop()
-        return self._loop
-    
-    async def _run_in_executor(self, func, *args, **kwargs):
-        if self._executor is None:
-            self._executor = ThreadPoolExecutor(max_workers=4)
-        loop = await self._ensure_loop()
-        return await loop.run_in_executor(self._executor, func, *args, **kwargs)
-    
-    def _get_connection(self):
-        conn = sqlite3.connect(
-            self._uri if self.config.get('database', ':memory:') == ':memory:' else self.config['database'],
-            uri=True,
-            check_same_thread=False
-        )
-        conn.row_factory = sqlite3.Row
-        return conn
-    
-    
-    async def query(self, query: str, params: Optional[Dict[str, Any]] = None) -> Any:
-        with self._get_connection() as conn:
-            cursor = conn.cursor()
-            cursor.execute(query, params or {})
-            conn.commit()
-            return cursor
-    
-    async def find(
-        self,
-        table: str,
-        params: Optional[Dict[str, Any]] = None,
-        skip: int = 0,
-        limit: Optional[int] = None,
-        **kwargs: Any,
-    ) -> List[Dict]:
-        quoted_table = SQLIdentifier.quote_identifier(table, 'sqlite')
-        query = f"SELECT * FROM {quoted_table}"
-        sql_params = {}
-        
-        if params:
-            conditions = " AND ".join(
-                f"{SQLIdentifier.quote_identifier(k, 'sqlite')} = :{k}" 
-                for k in params.keys()
-            )
-            query += f" WHERE {conditions}"
-            sql_params = params
-        if limit is not None:
-            lim = int(limit)
-            off = int(skip)
-            query += f" LIMIT {lim} OFFSET {off}"
-        
-        with self._get_connection() as conn:
-            cursor = conn.cursor()
-            cursor.execute(query, sql_params)
-            return [dict(row) for row in cursor.fetchall()]
-    
-    async def find_one(self, table: str, params: Optional[Dict[str, Any]] = None) -> Optional[Dict]:
-        quoted_table = SQLIdentifier.quote_identifier(table, 'sqlite')
-        query = f"SELECT * FROM {quoted_table}"
-        sql_params = {}
-        
-        if params:
-            conditions = " AND ".join(
-                f"{SQLIdentifier.quote_identifier(k, 'sqlite')} = :{k}" 
-                for k in params.keys()
-            )
-            query += f" WHERE {conditions} LIMIT 1"
-            sql_params = params
-        
-        with self._get_connection() as conn:
-            cursor = conn.cursor()
-            cursor.execute(query, sql_params)
-            row = cursor.fetchone()
-            return dict(row) if row else None
-    
-    async def insert_one(self, table: str, data: dict) -> Any:
-        if 'id' in data and isinstance(data['id'], str):
-            del data['id']
-        
-        for key, value in data.items():
-            if isinstance(value, str) and ('_at' in key or key.endswith('date')):
-                try:
-                    dt = datetime.fromisoformat(value)
-                    data[key] = dt.strftime('%Y-%m-%d %H:%M:%S')
-                except ValueError:
-                    pass
-        
-        quoted_table = SQLIdentifier.quote_identifier(table, 'sqlite')
-        columns = SQLIdentifier.quote_identifiers(list(data.keys()), 'sqlite')
-        placeholders = ", ".join(f":{k}" for k in data.keys())
-        query = f"INSERT INTO {quoted_table} ({columns}) VALUES ({placeholders})"
-        
-        with self._get_connection() as conn:
-            cursor = conn.cursor()
-            cursor.execute(query, data)
-            conn.commit()
-            return cursor.lastrowid
-    
-    def insert_many(self, table: str, data: List[dict]) -> Any:
-        if not data:
-            return None
-        
-        quoted_table = SQLIdentifier.quote_identifier(table, 'sqlite')
-        columns = SQLIdentifier.quote_identifiers(list(data[0].keys()), 'sqlite')
-        placeholders = ", ".join(f":{k}" for k in data[0].keys())
-        query = f"INSERT INTO {quoted_table} ({columns}) VALUES ({placeholders})"
-        
-        with self._get_connection() as conn:
-            cursor = conn.cursor()
-            cursor.executemany(query, data)
-            conn.commit()
-            return cursor.rowcount
-    
-    async def update_many(self, table: str, params: dict, data: dict) -> Any:
-        quoted_table = SQLIdentifier.quote_identifier(table, 'sqlite')
-        set_values = ", ".join(
-            f"{SQLIdentifier.quote_identifier(k, 'sqlite')} = :{k}" 
-            for k in data.keys()
-        )
-        conditions = " AND ".join(
-            f"{SQLIdentifier.quote_identifier(k, 'sqlite')} = :where_{k}" 
-            for k in params.keys()
-        )
-        query = f"UPDATE {quoted_table} SET {set_values} WHERE {conditions}"
-        
-        params_with_prefix = {f"where_{k}": v for k, v in params.items()}
-        
-        with self._get_connection() as conn:
-            cursor = conn.cursor()
-            cursor.execute(query, {**data, **params_with_prefix})
-            conn.commit()
-            return cursor.rowcount
-    
-    async def update_one(self, table: str, params: dict, data: dict) -> Any:
-        quoted_table = SQLIdentifier.quote_identifier(table, 'sqlite')
-        set_values = ", ".join(
-            f"{SQLIdentifier.quote_identifier(k, 'sqlite')} = :{k}" 
-            for k in data.keys()
-        )
-        conditions = " AND ".join(
-            f"{SQLIdentifier.quote_identifier(k, 'sqlite')} = :where_{k}" 
-            for k in params.keys()
-        )
-        query = f"UPDATE {quoted_table} SET {set_values} WHERE rowid IN (SELECT rowid FROM {quoted_table} WHERE {conditions} LIMIT 1)"
+from .sql import Result, SQLDatabase
 
-        params_with_prefix = {f"where_{k}": v for k, v in params.items()}
 
-        with self._get_connection() as conn:
-            cursor = conn.cursor()
-            cursor.execute(query, {**data, **params_with_prefix})
-            conn.commit()
-            return cursor.rowcount
-        
-    async def delete_one(self, table: str, params: dict) -> Any:
-        quoted_table = SQLIdentifier.quote_identifier(table, 'sqlite')
-        conditions = " AND ".join(
-            f"{SQLIdentifier.quote_identifier(k, 'sqlite')} = :{k}" 
-            for k in params.keys()
-        )
-        query = f"DELETE FROM {quoted_table} WHERE {conditions} LIMIT 1"
-        
-        with self._get_connection() as conn:
-            cursor = conn.cursor()
-            cursor.execute(query, params)
-            conn.commit()
-            return cursor.rowcount
-    
-    async def delete_many(self, table: str, params: dict) -> Any:
-        quoted_table = SQLIdentifier.quote_identifier(table, 'sqlite')
-        conditions = " AND ".join(
-            f"{SQLIdentifier.quote_identifier(k, 'sqlite')} = :{k}" 
-            for k in params.keys()
-        )
-        query = f"DELETE FROM {quoted_table} WHERE {conditions}"
-        
-        with self._get_connection() as conn:
-            cursor = conn.cursor()
-            cursor.execute(query, params)
-            conn.commit()
-            return cursor.rowcount
+def _regexp(pattern: str, value: Any) -> bool:
+    # Runs Python's re on the database thread: a pathological user-supplied $regex pattern stalls
+    # every query on this database. Escape untrusted input (re.escape) or use $like instead.
+    return value is not None and re.search(pattern, str(value)) is not None
 
-    async def sum(self, table: str, column: str, params: dict = {}) -> Union[int, float]:
-        quoted_table = SQLIdentifier.quote_identifier(table, 'sqlite')
-        quoted_column = SQLIdentifier.quote_identifier(column, 'sqlite')
-        query = f"SELECT SUM({quoted_column}) as total FROM {quoted_table}"
-        
-        if params:
-            conditions = " AND ".join(
-                f"{SQLIdentifier.quote_identifier(k, 'sqlite')} = :{k}" 
-                for k in params.keys()
-            )
-            query += f" WHERE {conditions}"
-        
-        with self._get_connection() as conn:
-            cursor = conn.cursor()
-            cursor.execute(query, params)
-            row = cursor.fetchone()
-            return float(row[0]) if row and row[0] is not None else 0
+
+class SQLiteDB(SQLDatabase):
+    """SQLite database.
+
+    ponytail: one connection driven by a single worker thread, so calls never block the event loop
+    and never race each other. A transaction holds that connection exclusively: other tasks wait
+    until it commits or rolls back, so their writes never land inside it. Under concurrent load
+    transactions run one at a time; use a server database if that matters. The exclusive hold is per
+    event loop, so don't share one SQLiteDB between threads that each run their own loop and use transactions.
+    """
+
+    dbms = 'sqlite'
+    unlimited = '-1'
+
+    def __init__(self, database: Any = ':memory:', **kwargs):
+        super().__init__(database=str(database), **kwargs)
+        self._conn: Any = None
+        self._executor: Any = None
+        self._open_lock = threading.Lock()
+        self._locks: 'weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Lock]' = weakref.WeakKeyDictionary()
+
+    def _open(self) -> sqlite3.Connection:
+        with self._open_lock:  # threads running their own loops may open it at the same time
+            return self._conn or self._open_locked()
+
+    def _open_locked(self) -> sqlite3.Connection:
+        if self._conn is None:
+            path = self.config['database']
+            is_uri = path.startswith('file:')
+            if path != ':memory:' and not is_uri:
+                Path(path).parent.mkdir(parents=True, exist_ok=True)
+            conn = sqlite3.connect(path, check_same_thread=False, isolation_level=None, uri=is_uri)
+            conn.row_factory = sqlite3.Row
+            conn.create_function('REGEXP', 2, _regexp, deterministic=True)
+            self._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix='odbms-sqlite')
+            self._conn = conn
+        return self._conn
+
+    async def connect(self) -> None:
+        self._open()
+
+    async def disconnect(self) -> None:
+        if self._conn is not None:
+            conn, executor = self._conn, self._executor
+            self._conn = self._executor = None
+            executor.submit(conn.close).result()
+            executor.shutdown(wait=True)
+
+    def adapt(self, value: Any) -> Any:
+        value = super().adapt(value)
+        # sqlite3's implicit datetime adapters are deprecated (Python 3.12); store ISO-8601 text.
+        if isinstance(value, datetime):
+            return value.isoformat()  # same 'T' format odbms 0.5 stored, so old and new rows compare
+        if isinstance(value, date):
+            return value.isoformat()
+        if isinstance(value, Decimal):
+            return str(value)
+        return value
+
+    def _prepare(self, sql: str) -> str:
+        return sql.replace('%s', '?')
+
+    def _first_row(self, table: str, where: str) -> str:
+        return f' WHERE rowid IN (SELECT rowid FROM {self.q(table)}{where} LIMIT 1)'
+
+    def _lock(self) -> asyncio.Lock:
+        loop = asyncio.get_running_loop()
+        lock = self._locks.get(loop)
+        if lock is None:
+            lock = self._locks[loop] = asyncio.Lock()
+        return lock
+
+    @asynccontextmanager
+    async def _connection(self):
+        # Held for one statement, or from BEGIN to COMMIT/ROLLBACK (see SQLDatabase.begin_transaction).
+        async with self._lock():
+            yield self._open()
+
+    @staticmethod
+    def _run_sync(conn: sqlite3.Connection, sql: str, params: Any, many: bool) -> Result:
+        cursor = conn.executemany(sql, params) if many else conn.execute(sql, params or ())
+        try:
+            rows = [dict(row) for row in cursor.fetchall()] if cursor.description else None
+            return Result(rows, cursor.rowcount, cursor.lastrowid)
+        finally:
+            cursor.close()
+
+    async def _run(self, conn: Any, sql: str, params: Any, many: bool) -> Result:
+        return await asyncio.get_running_loop().run_in_executor(
+            self._executor, self._run_sync, conn, sql, params, many)
+
+    async def _begin(self, conn: Any) -> None:
+        await self._run(conn, 'BEGIN', None, False)
+
+    async def _commit(self, conn: Any) -> None:
+        await self._run(conn, 'COMMIT', None, False)
+
+    async def _rollback(self, conn: Any) -> None:
+        await self._run(conn, 'ROLLBACK', None, False)
+
+    async def tables(self) -> List[str]:
+        rows = await self.query("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'")
+        return [r['name'] for r in rows]
+
+    async def columns(self, table: str) -> List[str]:
+        rows = await self.query(f'PRAGMA table_info({self.q(table)})')
+        return [r['name'] for r in rows]

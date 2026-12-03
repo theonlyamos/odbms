@@ -1,287 +1,113 @@
-from sys import exit
-from typing import Dict, List, Any, Optional, Union, Type, cast
-import asyncio
-import aiopg
-from aiopg import Pool, Connection, Cursor
+"""PostgreSQL backend built on asyncpg (works with every asyncio event loop, including Windows')."""
+import json
+import re
+from contextlib import asynccontextmanager
+from typing import Any, List
 
-from .base import ORM
-from ..query_utils import SQLIdentifier, QueryBuilder
+import asyncpg
 
-class PostgresqlDB(ORM):
-    _db: Optional[Connection] = None
-    _dbms: str = 'postgresql'
-    _pool: Optional[Pool] = None
-    _loop: Optional[asyncio.AbstractEventLoop] = None
-    _transaction_conn: Optional[Connection] = None
+from .sql import LoopBoundPool, Result, SQLDatabase, json_default
 
-    @classmethod
-    async def connect(cls, dbsettings: dict) -> None:
-        try:
-            dsn = (
-                f"dbname={dbsettings.get('database')} "
-                f"user={dbsettings['user']} "
-                f"password={dbsettings['password']} "
-                f"host={dbsettings.get('host', 'localhost')} "
-                f"port={dbsettings.get('port', 5432)}"
-            )
-            cls._pool = await aiopg.create_pool(dsn, minsize=1, maxsize=10)
-        except Exception as e:
-            if 'database' in str(e):
-                dbsettings = dbsettings.copy()
-                dsn = (
-                    f"user={dbsettings['user']} "
-                    f"password={dbsettings['password']} "
-                    f"host={dbsettings.get('host', 'localhost')} "
-                    f"port={dbsettings.get('port', 5432)}"
-                )
-                cls._pool = await aiopg.create_pool(dsn, minsize=1, maxsize=10)
-            else:
-                print(str(e))
-                exit(1)
-    
-    @classmethod
-    async def disconnect(cls) -> None:
-        if cls._pool:
-            cls._pool.close()
-            if cls._loop:
-                await cls._pool.wait_closed()
-        if cls._loop:
-            cls._loop.close()
-            cls._loop = None
-    
-    @classmethod
-    async def begin_transaction(cls) -> Connection:
-        if cls._pool is None:
-            raise RuntimeError("Database not connected")
-        cls._transaction_conn = await cls._pool.acquire()
-        async with cls._transaction_conn.cursor() as cur:
-            await cur.execute("BEGIN")
-        return cls._transaction_conn
-    
-    @classmethod
-    async def commit(cls) -> None:
-        if cls._transaction_conn:
-            async with cls._transaction_conn.cursor() as cur:
-                await cur.execute("COMMIT")
-            cls._pool.release(cls._transaction_conn)
-            cls._transaction_conn = None
-    
-    @classmethod
-    async def rollback(cls) -> None:
-        if cls._transaction_conn:
-            async with cls._transaction_conn.cursor() as cur:
-                await cur.execute("ROLLBACK")
-            cls._pool.release(cls._transaction_conn)
-            cls._transaction_conn = None
+_ROW_RETURNING = re.compile(r'^\s*(SELECT|WITH|VALUES|SHOW|EXPLAIN|TABLE)\b|\bRETURNING\b', re.IGNORECASE)
+# Quoted identifiers, string literals and comments, blanked out before looking for RETURNING.
+_NOISE = re.compile(r"\"(?:[^\"]|\"\")*\"|'(?:[^']|'')*'|--[^\n]*|/\*.*?\*/", re.DOTALL)
 
-    @classmethod
-    async def query(cls, query: str, params: Optional[Dict[str, Any]] = None) -> Any:
-        if cls._pool is None:
-            raise RuntimeError("Database not connected")
-        async with cls._pool.acquire() as conn:
-            async with conn.cursor() as cur:
-                await cur.execute(query, params or {})
-                return cur
 
-    @classmethod
-    async def insert_one(cls, table: str, data: dict) -> Union[str, int]:
-        if cls._pool is None:
-            raise RuntimeError("Database not connected")
+def _returns_rows(sql: str) -> bool:
+    return _ROW_RETURNING.search(_NOISE.sub(' ', sql)) is not None
 
-        quoted_table = SQLIdentifier.quote_identifier(table, 'postgresql')
-        columns = SQLIdentifier.quote_identifiers(list(data.keys()), 'postgresql')
-        placeholders = ', '.join(['%s'] * len(data))
-        query = f'INSERT INTO {quoted_table} ({columns}) VALUES ({placeholders}) RETURNING id'
 
-        async with cls._pool.acquire() as conn:
-            async with conn.cursor() as cur:
-                await cur.execute(query, tuple(data.values()))
-                result = await cur.fetchone()
-                return result[0] if result else 0
-    
-    @classmethod
-    async def insert_many(cls, table: str, data: List[dict]):
-        if cls._pool is None:
-            raise RuntimeError("Database not connected")
-        
-        if not data:
-            return 0
-        
-        columns = list(data[0].keys())
-        quoted_table = SQLIdentifier.quote_identifier(table, 'postgresql')
-        quoted_columns = SQLIdentifier.quote_identifiers(columns, 'postgresql')
-        placeholders = ', '.join(['%s'] * len(columns))
-        query = f'INSERT INTO {quoted_table} ({quoted_columns}) VALUES ({placeholders})'
-        params = [tuple(item.get(c) for c in columns) for item in data]
+def _encode_json(value: Any) -> str:
+    return value if isinstance(value, str) else json.dumps(value, default=json_default)
 
-        async with cls._pool.acquire() as conn:
-            async with conn.cursor() as cur:
-                await cur.executemany(query, params)
-                return cur.rowcount
 
-    @classmethod
-    async def find(
-        cls,
-        table: str,
-        filter: Optional[Dict[str, Any]] = None,
-        columns: list = ['*'],
-        skip: int = 0,
-        limit: Optional[int] = None,
-        **kwargs: Any,
-    ) -> List[Dict[str, Any]]:
-        if cls._pool is None:
-            raise RuntimeError("Database not connected")
+async def _init_connection(conn: asyncpg.Connection) -> None:
+    for name in ('json', 'jsonb'):
+        await conn.set_type_codec(name, encoder=_encode_json, decoder=json.loads, schema='pg_catalog')
 
-        quoted_table = SQLIdentifier.quote_identifier(table, 'postgresql')
-        col_str = SQLIdentifier.quote_identifiers(columns, 'postgresql') if columns != ['*'] else '*'
-        query = f'SELECT {col_str} FROM {quoted_table}'
-        params: list[Any] = []
-        
-        if filter:
-            conditions = ' AND '.join([f'{SQLIdentifier.quote_identifier(k, "postgresql")} = %s' for k in filter.keys()])
-            query += f' WHERE {conditions}'
-            params = list(filter.values())
-        if limit is not None:
-            query += ' LIMIT %s OFFSET %s'
-            params.extend([int(limit), int(skip)])
 
-        async with cls._pool.acquire() as conn:
-            async with conn.cursor() as cur:
-                await cur.execute(query, tuple(params))
-                results = await cur.fetchall()
-                if not results or cur.description is None:
-                    return []
-                column_names = [desc[0] for desc in cur.description]
-                return [dict(zip(column_names, row)) for row in results]
+class PostgresqlDB(SQLDatabase):
+    """PostgreSQL database. Raw query() SQL uses asyncpg's `$1, $2` placeholders."""
 
-    @classmethod
-    async def find_one(cls, table: str, filter: dict = {}, columns: list = ['*']) -> Optional[Dict[str, Any]]:
-        if cls._pool is None:
-            raise RuntimeError("Database not connected")
+    dbms = 'postgresql'
+    regex_operator = '~'
 
-        quoted_table = SQLIdentifier.quote_identifier(table, 'postgresql')
-        col_str = SQLIdentifier.quote_identifiers(columns, 'postgresql') if columns != ['*'] else '*'
-        query = f'SELECT {col_str} FROM {quoted_table}'
-        
-        if filter:
-            conditions = ' AND '.join([f'{SQLIdentifier.quote_identifier(k, "postgresql")} = %s' for k in filter.keys()])
-            query += f' WHERE {conditions}'
-        query += ' LIMIT 1'
+    def __init__(self, **kwargs):
+        super().__init__(**kwargs)
+        self._pool = LoopBoundPool(self._create_pool, lambda pool: pool.close())
 
-        async with cls._pool.acquire() as conn:
-            async with conn.cursor() as cur:
-                await cur.execute(query, tuple(filter.values()))
-                result = await cur.fetchone()
-                if not result or cur.description is None:
-                    return None
-                column_names = [desc[0] for desc in cur.description]
-                return dict(zip(column_names, result))
+    async def _create_pool(self) -> asyncpg.Pool:
+        c = self.config
+        return await asyncpg.create_pool(
+            host=c.get('host', 'localhost'), port=int(c.get('port') or 5432),
+            user=c.get('user') or c.get('username'), password=c.get('password'), database=c.get('database'),
+            min_size=c.get('min_size', 1), max_size=c.get('max_size', 10), init=_init_connection,
+            timeout=c.get('connect_timeout', 10),
+        )
 
-    @classmethod
-    async def update_many(cls, table: str, filter: dict, data: dict) -> int:
-        if cls._pool is None:
-            raise RuntimeError("Database not connected")
+    async def connect(self) -> None:
+        await self._pool.get()
 
-        quoted_table = SQLIdentifier.quote_identifier(table, 'postgresql')
-        set_clause = ', '.join([f"{SQLIdentifier.quote_identifier(k, 'postgresql')} = %s" for k in data.keys()])
-        query = f'UPDATE {quoted_table} SET {set_clause}'
-        
-        params = list(data.values())
-        if filter:
-            conditions = ' AND '.join([f"{SQLIdentifier.quote_identifier(k, 'postgresql')} = %s" for k in filter.keys()])
-            query += f' WHERE {conditions}'
-            params.extend(filter.values())
+    async def disconnect(self) -> None:
+        await self._pool.close()
 
-        async with cls._pool.acquire() as conn:
-            async with conn.cursor() as cur:
-                await cur.execute(query, tuple(params))
-                return cur.rowcount
+    def _prepare(self, sql: str) -> str:
+        counter = iter(range(1, 1_000_000))
+        return re.sub(r'%s', lambda _: f'${next(counter)}', sql)
 
-    @classmethod
-    async def update_one(cls, table: str, filter: dict, data: dict) -> int:
-        if cls._pool is None:
-            raise RuntimeError("Database not connected")
+    def _first_row(self, table: str, where: str) -> str:
+        # FOR UPDATE locks the row first. ponytail: a row moved by a concurrent update can still be
+        # missed (the outer scan keeps its snapshot); id lookups skip this path (see _one_row).
+        return f' WHERE ctid IN (SELECT ctid FROM {self.q(table)}{where} LIMIT 1 FOR UPDATE)'
 
-        quoted_table = SQLIdentifier.quote_identifier(table, 'postgresql')
-        set_clause = ', '.join([f"{SQLIdentifier.quote_identifier(k, 'postgresql')} = %s" for k in data.keys()])
-        query = f'UPDATE {quoted_table} SET {set_clause}'
-        
-        params = list(data.values())
-        if filter:
-            conditions = ' AND '.join([f"{SQLIdentifier.quote_identifier(k, 'postgresql')} = %s" for k in filter.keys()])
-            query += f' WHERE {conditions}'
-            params.extend(filter.values())
-        query += ' LIMIT 1'
+    async def _insert(self, sql: str, params: List[Any], data: dict) -> Any:
+        rows = (await self._execute(sql + ' RETURNING *', params)).rows
+        return rows[0].get('id') if rows else None
 
-        async with cls._pool.acquire() as conn:
-            async with conn.cursor() as cur:
-                await cur.execute(query, tuple(params))
-                return cur.rowcount
+    async def insert_one(self, table: str, data: dict) -> Any:
+        new_id = await super().insert_one(table, data)
+        if isinstance(data.get('id'), int):
+            # An explicit id doesn't advance the identity sequence; move it past the new id so later
+            # generated ids don't collide. (No-op for tables without an id sequence.)
+            await self._execute(
+                f'SELECT setval(s, GREATEST((SELECT MAX({self.q("id")}) FROM {self.q(table)}), nextval(s) - 1)) '
+                f"FROM pg_get_serial_sequence(%s, 'id') AS s", [self.q(table)])
+        return new_id
 
-    @classmethod
-    async def delete_many(cls, table: str, filter: dict) -> int:
-        if cls._pool is None:
-            raise RuntimeError("Database not connected")
+    @asynccontextmanager
+    async def _connection(self):
+        pool = await self._pool.get()
+        async with pool.acquire() as conn:
+            yield conn
 
-        quoted_table = SQLIdentifier.quote_identifier(table, 'postgresql')
-        query = f'DELETE FROM {quoted_table}'
-        if filter:
-            conditions = ' AND '.join([f"{SQLIdentifier.quote_identifier(k, 'postgresql')} = %s" for k in filter.keys()])
-            query += f' WHERE {conditions}'
+    async def _run(self, conn: Any, sql: str, params: Any, many: bool) -> Result:
+        if many:
+            await conn.executemany(sql, params)
+            return Result(None, len(params))
+        args = tuple(params or ())
+        if _returns_rows(sql):
+            rows = [dict(r) for r in await conn.fetch(sql, *args)]
+            return Result(rows, len(rows))
+        status = await conn.execute(sql, *args)
+        last = status.rsplit(' ', 1)[-1] if status else ''
+        return Result(None, int(last) if last.isdigit() else 0)
 
-        async with cls._pool.acquire() as conn:
-            async with conn.cursor() as cur:
-                await cur.execute(query, tuple(filter.values()))
-                return cur.rowcount
+    async def _begin(self, conn: Any) -> None:
+        await conn.execute('BEGIN')
 
-    @classmethod
-    async def delete_one(cls, table: str, filter: dict) -> int:
-        if cls._pool is None:
-            raise RuntimeError("Database not connected")
+    async def _commit(self, conn: Any) -> None:
+        await conn.execute('COMMIT')
 
-        quoted_table = SQLIdentifier.quote_identifier(table, 'postgresql')
-        query = f'DELETE FROM {quoted_table}'
-        if filter:
-            conditions = ' AND '.join([f"{SQLIdentifier.quote_identifier(k, 'postgresql')} = %s" for k in filter.keys()])
-            query += f' WHERE {conditions}'
-        query += ' LIMIT 1'
+    async def _rollback(self, conn: Any) -> None:
+        await conn.execute('ROLLBACK')
 
-        async with cls._pool.acquire() as conn:
-            async with conn.cursor() as cur:
-                await cur.execute(query, tuple(filter.values()))
-                return cur.rowcount
+    async def tables(self) -> List[str]:
+        rows = await self.query(
+            'SELECT table_name AS name FROM information_schema.tables WHERE table_schema = current_schema()')
+        return [r['name'] for r in rows]
 
-    @classmethod
-    async def sum(cls, table: str, column: str, filter: dict = {}) -> Union[int, float]:
-        if cls._pool is None:
-            raise RuntimeError("Database not connected")
-
-        quoted_table = SQLIdentifier.quote_identifier(table, 'postgresql')
-        quoted_column = SQLIdentifier.quote_identifier(column, 'postgresql')
-        query = f'SELECT SUM({quoted_column}) as total FROM {quoted_table}'
-        if filter:
-            conditions = ' AND '.join([f'{SQLIdentifier.quote_identifier(k, "postgresql")} = %s' for k in filter.keys()])
-            query += f' WHERE {conditions}'
-
-        async with cls._pool.acquire() as conn:
-            async with conn.cursor() as cur:
-                await cur.execute(query, tuple(filter.values()))
-                result = await cur.fetchone()
-                return float(result[0]) if result and result[0] is not None else 0
-    
-    @classmethod
-    async def count(cls, table: str, filter: dict = {}) -> int:
-        if cls._pool is None:
-            raise RuntimeError("Database not connected")
-        
-        quoted_table = SQLIdentifier.quote_identifier(table, 'postgresql')
-        query = f'SELECT COUNT(*) FROM {quoted_table}'
-        if filter:
-            conditions = ' AND '.join([f'{SQLIdentifier.quote_identifier(k, "postgresql")} = %s' for k in filter.keys()])
-            query += f' WHERE {conditions}'
-
-        async with cls._pool.acquire() as conn:
-            async with conn.cursor() as cur:
-                await cur.execute(query, tuple(filter.values()))
-                result = await cur.fetchone()
-                return result[0] if result else 0
+    async def columns(self, table: str) -> List[str]:
+        rows = await self.query(
+            'SELECT column_name AS name FROM information_schema.columns '
+            'WHERE table_schema = current_schema() AND table_name = $1 ORDER BY ordinal_position', [table])
+        return [r['name'] for r in rows]
