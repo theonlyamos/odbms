@@ -13,6 +13,10 @@ from ..database import Conditions, Database, Sort, Transaction, normalize_sort
 from .sql import LoopBoundPool
 
 
+_NOT_NULL_TYPES = ['double', 'string', 'object', 'array', 'binData', 'objectId', 'bool', 'date', 'regex',
+                   'javascript', 'int', 'timestamp', 'long', 'decimal', 'minKey', 'maxKey']
+
+
 def _like_to_regex(pattern: str) -> str:
     out = []
     for ch in pattern:
@@ -75,7 +79,9 @@ class MongoDB(Database):
         return AsyncMongoClient(host=host, port=int(c.get('port') or 27017), **options)
 
     async def _db(self):
-        return (await self._client.get())[self.config['database']]
+        client = await self._client.get()
+        name = self.config.get('database')
+        return client[name] if name else client.get_default_database('runit')  # URI's /db, else 'runit'
 
     async def _coll(self, table: str):
         return (await self._db())[table]
@@ -199,13 +205,17 @@ class MongoDB(Database):
 
     # Schema ------------------------------------------------------------------------
     async def create_index(self, table: str, columns: Union[str, List[str]], unique: bool = False,
-                           name: Optional[str] = None) -> None:
+                           name: Optional[str] = None, assigned_only: bool = False) -> None:
+        """assigned_only: uniqueness applies only to documents where every column is set (not null/missing)."""
         columns = [columns] if isinstance(columns, str) else list(columns)
         name = name or f"{'uq' if unique else 'ix'}_{table}_{'_'.join(columns)}"
-        await (await self._coll(table)).create_index([(c, 1) for c in columns], unique=unique, name=name)
+        extra = {}
+        if assigned_only:
+            extra['partialFilterExpression'] = {c: {'$type': _NOT_NULL_TYPES} for c in columns}
+        await (await self._coll(table)).create_index([(c, 1) for c in columns], unique=unique, name=name, **extra)
 
     async def drop_table(self, table: str) -> None:
-        await (await self._coll(table)).drop()
+        await (await self._coll(table)).drop(session=self._session())
 
     async def drop_collection(self, table: str) -> None:
         await self.drop_table(table)

@@ -17,7 +17,7 @@ from pydantic import BaseModel, BeforeValidator, Field, model_validator
 
 from .database import Sort, normalize_sort
 from .dbms import DBMS
-from .fields import ComputedField, Field as ModelField, ManyToMany, OneToMany, RelationshipField
+from .fields import ComputedField, Field as ModelField, ManyToMany, OneToMany, OneToOne, RelationshipField
 
 _inflect = inflect.engine()
 _plural = functools.lru_cache(maxsize=None)(_inflect.plural)
@@ -341,7 +341,9 @@ class Model(BaseModel, metaclass=ModelMetaclass):
         for name, field in cls._fields.items():
             if field.unique or field.index:
                 key = cls._relation_key(name, field) if isinstance(field, RelationshipField) else name
-                await db.create_index(table, key, unique=field.unique)
+                # MongoDB counts a null/missing key as a value; let many unset one-to-one ids coexist like SQL NULLs
+                extra = {'assigned_only': True} if db.dbms == 'mongodb' and isinstance(field, OneToOne) else {}
+                await db.create_index(table, key, unique=field.unique, **extra)
 
     _create_table_async = create_table_async  # backwards compatible name
 
