@@ -209,7 +209,8 @@ odbms sqlite --database app.db
 - `find()`/`find_one()` take `projection=[...]` instead of `columns=[...]`.
 - `QueryBuilder.where()` only accepts the operators in `QueryBuilder.OPERATORS` and raises `ValueError` otherwise.
 - Lists are stored as JSON. List values saved by 0.5 as `a::b` text are still read, including single values.
-- SQLite stores datetimes as ISO-8601 text with a `T` separator, as 0.5 did.
+- SQLite stores datetimes as ISO-8601 text with a `T` separator. 0.5 also wrote sqlite3's default
+  `YYYY-MM-DD HH:MM:SS` layout in places; datetime filters match rows in either layout.
 - `delete()` and `update()` on an instance without an id raise `ValueError` instead of touching another record.
 - `find(limit=0)` returns no records on every backend (MongoDB used to treat 0 as "no limit").
 - Adding a field to a model adds the column on the next `create_table()` and fills existing rows with the field's

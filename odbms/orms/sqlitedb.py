@@ -69,9 +69,11 @@ class SQLiteDB(SQLDatabase):
 
     def adapt(self, value: Any) -> Any:
         value = super().adapt(value)
-        # sqlite3's implicit datetime adapters are deprecated (Python 3.12); store ISO-8601 text.
+        # sqlite3's implicit datetime adapters are deprecated (Python 3.12); store ISO-8601 text with a
+        # 'T' separator. 0.5 also wrote that adapter's 'YYYY-MM-DD HH:MM:SS' layout (datetimes passed
+        # straight to the driver); _operator() makes datetime filters match both.
         if isinstance(value, datetime):
-            return value.isoformat()  # same 'T' format odbms 0.5 stored, so old and new rows compare
+            return value.isoformat()
         if isinstance(value, date):
             return value.isoformat()
         if isinstance(value, Decimal):
@@ -80,6 +82,18 @@ class SQLiteDB(SQLDatabase):
 
     def _prepare(self, sql: str) -> str:
         return sql.replace('%s', '?')
+
+    def _operator(self, col: str, op: str, value: Any):
+        values = value if op in ('$in', '$nin') and isinstance(value, (list, tuple, set, frozenset)) else [value]
+        if any(isinstance(v, datetime) for v in values):
+            # Rows may hold 'YYYY-MM-DDTHH:MM:SS' or 0.5's 'YYYY-MM-DD HH:MM:SS'; compare in the 'T'
+            # layout adapt() binds. ponytail: the REPLACE() skips an index on the column.
+            col = f"REPLACE({col}, ' ', 'T')"
+        return super()._operator(col, op, value)
+
+    async def _primary_key(self, table: str) -> List[str]:
+        rows = await self.query(f'PRAGMA table_info({self.q(table)})')
+        return [r['name'] for r in sorted(rows, key=lambda r: r['pk']) if r['pk']]
 
     def _first_row(self, table: str, where: str) -> str:
         return f' WHERE rowid IN (SELECT rowid FROM {self.q(table)}{where} LIMIT 1)'

@@ -231,7 +231,7 @@ class SQLDatabase(Database):
             raise ValueError("No data to update")
         sets = ', '.join(f'{self.q(k)} = %s' for k in data)
         where, where_params = self.where(conditions)
-        sql = f'UPDATE {self.q(table)} SET {sets}' + (self._one_row(table, conditions, where) if one else where)
+        sql = f'UPDATE {self.q(table)} SET {sets}' + (await self._one_row(table, conditions, where) if one else where)
         count = (await self._execute(sql, [self.adapt(v) for v in data.values()] + where_params)).rowcount
         # ponytail: update-then-insert, so two concurrent upserts with the same filter can both insert.
         # Back the filter with a unique index if that matters (the insert then fails instead).
@@ -247,7 +247,7 @@ class SQLDatabase(Database):
 
     async def delete_one(self, table: str, conditions: Conditions) -> int:
         where, params = self.where(conditions)
-        sql = f'DELETE FROM {self.q(table)}' + self._one_row(table, conditions, where)
+        sql = f'DELETE FROM {self.q(table)}' + await self._one_row(table, conditions, where)
         return (await self._execute(sql, params)).rowcount
 
     async def delete_many(self, table: str, conditions: Conditions) -> int:
@@ -292,12 +292,26 @@ class SQLDatabase(Database):
             raise RuntimeError("A transaction is already in progress")
         cm = self._connection()
         conn = await cm.__aenter__()
+        begin = asyncio.ensure_future(self._begin(conn))
         try:
-            await self._begin(conn)
-        except BaseException as exc:
-            await cm.__aexit__(type(exc), exc, exc.__traceback__)
+            await asyncio.shield(begin)
+        except BaseException:
+            # Cancelled mid-BEGIN: SQLite's worker thread may still be running it. Wait for it and undo
+            # it before releasing the connection, shielded so a second cancel can't skip the cleanup.
+            await asyncio.shield(asyncio.ensure_future(self._abort_begin(begin, conn, cm)))
             raise
         self._tx.set(Transaction(conn, cm))
+
+    async def _abort_begin(self, begin: asyncio.Future, conn: Any, cm: Any) -> None:
+        try:
+            await asyncio.wait([begin])
+            if not begin.cancelled() and begin.exception() is None:
+                try:
+                    await self._rollback(conn)
+                except Exception:
+                    await self._discard_if_in_transaction(conn)
+        finally:
+            await cm.__aexit__(None, None, None)
 
     async def commit(self) -> None:
         await self._end(self._pop_tx(), commit=True)
@@ -327,18 +341,28 @@ class SQLDatabase(Database):
             finally:
                 await tx.cm.__aexit__(None, None, None)
 
-    def _one_row(self, table: str, conditions: Conditions, where: str) -> str:
-        # An id lookup hits at most one row through the primary key: no row-limiting subquery needed
-        # (and on PostgreSQL that also avoids ctid lookups missing rows a concurrent update moved).
+    async def _one_row(self, table: str, conditions: Conditions, where: str) -> str:
+        # An id lookup on a table whose sole primary key is id hits at most one row: no row-limiting
+        # subquery needed (and on PostgreSQL that also avoids ctid lookups missing rows a concurrent
+        # update moved). Raw tables keyed on e.g. (id, site) take the LIMIT 1 path. The key is looked up
+        # on every call, not cached, so a table recreated with another key through raw DDL is seen.
+        # ponytail: one catalog query per id-keyed write; DDL landing between it and the write isn't covered.
         ids = [v for k, v in (conditions or {}).items() if k in ('id', '_id')]
-        if ids and ids[0] is not None and not isinstance(ids[0], dict):
+        if ids and ids[0] is not None and not isinstance(ids[0], dict) and await self._id_is_key(table):
             return where
         return self._first_row(table, where)
+
+    async def _id_is_key(self, table: str) -> bool:
+        return await self._primary_key(table) == ['id']
 
     # Driver hooks ------------------------------------------------------------------
     def _prepare(self, sql: str) -> str:
         """Convert builder placeholders (%s) to the driver's style."""
         return sql
+
+    async def _primary_key(self, table: str) -> List[str]:
+        """Primary key column names of table ([] when it has none or doesn't exist)."""
+        raise NotImplementedError
 
     def _first_row(self, table: str, where: str) -> str:
         """WHERE clause restricting an UPDATE/DELETE to the first matching row."""
@@ -406,9 +430,11 @@ class LoopBoundPool:
             # cancelled while waiting on a healthy pool must not close it for everyone else.
             if task.done() and (task.cancelled() or task.exception() is not None):
                 with self._lock:
-                    if self._pools.get(loop, (None,))[0] is task:
+                    owned = self._pools.get(loop, (None,))[0] is task
+                    if owned:
                         del self._pools[loop]
-                await guard.aclose()
+                if owned:  # otherwise close() already owns (and is closing) the guard
+                    await guard.aclose()
             raise
 
     async def _close_with_loop(self, loop: asyncio.AbstractEventLoop, task: asyncio.Future):
@@ -418,7 +444,11 @@ class LoopBoundPool:
             with self._lock:
                 if self._pools.get(loop, (None,))[0] is task:
                     del self._pools[loop]
-            if task.done() and not task.cancelled() and task.exception() is None:
+            if not task.done():
+                # close() while the pool is still being created: let creation finish, then close
+                # what it produced (cancelling could leak connections the driver already opened).
+                await asyncio.wait([task])
+            if not task.cancelled() and task.exception() is None:
                 await self._closer(task.result())
 
     async def close(self) -> None:
@@ -443,6 +473,10 @@ def _equalities(conditions: Conditions) -> Dict[str, Any]:
     """Plain field=value pairs from a filter, used as the base row for upserts."""
     out = {}
     for key, value in (conditions or {}).items():
+        if key == '$and' and isinstance(value, (list, tuple)):
+            for sub in value:
+                out.update(_equalities(sub))
+            continue
         if key.startswith('$'):
             continue
         if isinstance(value, dict) and value and all(str(k).startswith('$') for k in value):
