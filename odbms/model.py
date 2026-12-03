@@ -15,7 +15,7 @@ import inflect
 from bson.objectid import ObjectId
 from pydantic import BaseModel, BeforeValidator, Field, model_validator
 
-from .database import Sort
+from .database import Sort, normalize_sort
 from .dbms import DBMS
 from .fields import ComputedField, Field as ModelField, ManyToMany, OneToMany, RelationshipField
 
@@ -72,7 +72,8 @@ def _run_now_or_schedule(coro):
 
 # SQL column types per dialect. 'json' covers list/dict/nested models, 'pk' the id column.
 _COLUMN_TYPES = {
-    'sqlite': {bool: 'BOOLEAN', int: 'INTEGER', float: 'REAL', Decimal: 'NUMERIC', datetime: 'TIMESTAMP',
+    # Decimal is TEXT on SQLite: NUMERIC affinity would turn '0.1000000000000000000001' into a lossy REAL.
+    'sqlite': {bool: 'BOOLEAN', int: 'INTEGER', float: 'REAL', Decimal: 'TEXT', datetime: 'TIMESTAMP',
                date: 'DATE', str: 'TEXT', 'json': 'TEXT', 'pk': 'INTEGER PRIMARY KEY AUTOINCREMENT'},
     'postgresql': {bool: 'BOOLEAN', int: 'BIGINT', float: 'DOUBLE PRECISION', Decimal: 'NUMERIC',
                    datetime: 'TIMESTAMP', date: 'DATE', str: 'TEXT', 'json': 'JSONB',
@@ -203,8 +204,10 @@ class Model(BaseModel, metaclass=ModelMetaclass):
     @staticmethod
     def _decode_json(value: str, annotation: Any = list) -> Any:
         is_list = (get_origin(annotation) or annotation) is list
+        if not value:
+            return [] if is_list else None  # 0.5 stored an empty list as ''
         try:
-            decoded = json.loads(value) if value else None
+            decoded = json.loads(value)
         except (json.JSONDecodeError, TypeError):
             decoded = value
         if is_list and isinstance(decoded, (str, int, float, bool)):
@@ -284,7 +287,8 @@ class Model(BaseModel, metaclass=ModelMetaclass):
             return types['json']
         t = _unwrap(attr_type)
         if inspect.isclass(t) and issubclass(t, Enum):
-            t = int if issubclass(t, int) else str
+            values = [m.value for m in t]
+            t = int if values and all(isinstance(v, int) and not isinstance(v, bool) for v in values) else str
         for py_type in (bool, int, float, Decimal, datetime, date, str):
             if t is py_type:
                 if py_type is str and dbms == 'mysql':
@@ -303,11 +307,15 @@ class Model(BaseModel, metaclass=ModelMetaclass):
         for name, info in cls.model_fields.items():
             if name != 'id':
                 columns[name] = cls.get_column_type(info.annotation, dbms, cls._fields.get(name))
-        for name, field in cls._fields.items():
-            if isinstance(field, RelationshipField):
-                many = isinstance(field, (OneToMany, ManyToMany))
-                columns[cls._relation_key(name, field)] = _COLUMN_TYPES[dbms]['json' if many else int]
+        columns.update(cls._relation_columns(dbms))
         return {db.q(k): v for k, v in columns.items()}
+
+    @classmethod
+    def _relation_columns(cls, dbms: str) -> Dict[str, str]:
+        """{'author_id': type, 'tag_ids': type, ...}: the columns that hold relationship ids."""
+        return {cls._relation_key(name, field): _COLUMN_TYPES[dbms]['json' if isinstance(field, (OneToMany, ManyToMany))
+                                                                   else int]
+                for name, field in cls._fields.items() if isinstance(field, RelationshipField)}
 
     @classmethod
     def create_table(cls):
@@ -327,6 +335,9 @@ class Model(BaseModel, metaclass=ModelMetaclass):
             for name, info in cls.model_fields.items():
                 if name not in existing:
                     await cls._add_column(db, table, name, info)
+            for key, col_type in cls._relation_columns(db.dbms).items():
+                if key not in existing:  # a relationship added after the table was created
+                    await db.query(f'ALTER TABLE {db.q(table)} ADD COLUMN {db.q(key)} {col_type}')
         for name, field in cls._fields.items():
             if field.unique or field.index:
                 key = cls._relation_key(name, field) if isinstance(field, RelationshipField) else name
@@ -338,21 +349,29 @@ class Model(BaseModel, metaclass=ModelMetaclass):
     async def _add_column(cls, db, table: str, name: str, info) -> None:
         """Add a column for a field that was added to the model after its table was created.
 
-        Existing rows get the field's default. A required field with no default can't be filled
+        Existing rows get the field's default; a default_factory runs once per row (and gets that
+        row's data if it takes an argument). A required field with no default can't be filled
         in, so it's refused while the table has rows rather than leaving rows that fail to load.
         """
+        col_type = cls.get_column_type(info.annotation, db.dbms, cls._fields.get(name))
+        if info.default_factory is not None:
+            factory = info.default_factory
+            try:  # same rule pydantic uses: a one-parameter factory gets the data
+                takes_data = len(inspect.signature(factory).parameters) == 1
+            except (TypeError, ValueError):  # builtins such as list have no signature
+                takes_data = False
+            await db.query(f'ALTER TABLE {db.q(table)} ADD COLUMN {db.q(name)} {col_type}')
+            # ponytail: one UPDATE per existing row; fine for backfills, batch it if tables get huge.
+            for row in await db.find(table, {}):
+                value = factory(cls.normalise(row)) if takes_data else factory()  # type: ignore[call-arg]
+                await db.update_one(table, {'id': row['id']}, cls._prepare_data({name: value}))
+            return
         nullable = _allows_none(info.annotation)
-        default = None
-        if not info.is_required():
-            try:
-                default = info.get_default(call_default_factory=True)
-            except TypeError:  # a default_factory that needs the other fields' values
-                default = info.get_default(call_default_factory=True, validated_data={})
+        default = None if info.is_required() else info.get_default()
         if default is None and not nullable and await db.count(table):
             raise RuntimeError(
                 f"Can't add column {name!r} to {table!r}: existing rows have no value for it and the field "
                 f"has no default. Give the field a default (or make it Optional), or migrate the data first.")
-        col_type = cls.get_column_type(info.annotation, db.dbms, cls._fields.get(name))
         await db.query(f'ALTER TABLE {db.q(table)} ADD COLUMN {db.q(name)} {col_type}')
         if default is not None:
             await db.update_many(table, {name: None}, cls._prepare_data({name: default}))
@@ -465,6 +484,13 @@ class Model(BaseModel, metaclass=ModelMetaclass):
         if isinstance(value, str) and value.isdigit():
             return int(value)  # ids from URLs arrive as text; SQL ids created by odbms are integers
         return value
+
+    @classmethod
+    def _sort(cls, sort: Sort) -> Sort:
+        """Model field names -> stored names in a sort spec ('id' is '_id' on MongoDB)."""
+        if cls._db().dbms != 'mongodb':
+            return sort
+        return [('_id' if field == 'id' else field, direction) for field, direction in normalize_sort(sort)]
 
     @classmethod
     def _from_db(cls, row: Optional[Dict[str, Any]]) -> Optional[Self]:
@@ -598,7 +624,8 @@ class Model(BaseModel, metaclass=ModelMetaclass):
 
     @classmethod
     async def find_one(cls, conditions: Optional[Dict[str, Any]] = None, sort: Sort = None) -> Optional[Self]:
-        row = await cls._db().find_one(cls.table_name(), cls.normalise(conditions or {}, 'params'), sort=sort)
+        row = await cls._db().find_one(cls.table_name(), cls.normalise(conditions or {}, 'params'),
+                                        sort=cls._sort(sort))
         return cls._from_db(row)
 
     @classmethod
@@ -606,7 +633,7 @@ class Model(BaseModel, metaclass=ModelMetaclass):
                         skip: int = 0, limit: Optional[int] = None, sort: Sort = None) -> List[Self]:
         """Find records. conditions use MongoDB-style operators on every database."""
         rows = await cls._db().find(cls.table_name(), cls.normalise(conditions or {}, 'params'),
-                                    skip=skip, limit=limit, sort=sort)
+                                    skip=skip, limit=limit, sort=cls._sort(sort))
         instances = [cls(**cls.normalise(row)) for row in rows]
         if eager_load:
             await cls._eager_load_relationships(instances, eager_load)
@@ -642,7 +669,9 @@ class Model(BaseModel, metaclass=ModelMetaclass):
 
     @classmethod
     async def insert(cls, data: Dict[str, Any]) -> Any:
-        """Insert a raw dict and return the new id."""
+        """Insert a raw dict and return the new id. created_at/updated_at default to now."""
+        now = datetime.now()
+        data = {'created_at': now, 'updated_at': now, **data}
         return await cls._db().insert_one(cls.table_name(), cls._prepare_data(data))
 
     @classmethod
@@ -661,16 +690,25 @@ class Model(BaseModel, metaclass=ModelMetaclass):
     @classmethod
     async def update_one(cls, conditions: Dict[str, Any], data: Dict[str, Any], upsert: bool = False) -> int:
         """Update the first matching record; returns the number matched (0 or 1). Sets updated_at."""
-        data = {**data, 'updated_at': datetime.now()}
-        return await cls._db().update_one(cls.table_name(), cls.normalise(conditions, 'params'),
-                                          cls._prepare_data(data), upsert=upsert)
+        return await cls._update(cls._db().update_one, conditions, data, upsert)
 
     @classmethod
     async def update_many(cls, conditions: Dict[str, Any], data: Dict[str, Any], upsert: bool = False) -> int:
         """Update every matching record; returns the number matched. Sets updated_at."""
-        data = {**data, 'updated_at': datetime.now()}
-        return await cls._db().update_many(cls.table_name(), cls.normalise(conditions, 'params'),
-                                           cls._prepare_data(data), upsert=upsert)
+        return await cls._update(cls._db().update_many, conditions, data, upsert)
+
+    @classmethod
+    async def _update(cls, method, conditions: Dict[str, Any], data: Dict[str, Any], upsert: bool) -> int:
+        now = datetime.now()
+        table, where = cls.table_name(), cls.normalise(conditions, 'params')
+        count = await method(table, where, cls._prepare_data({**data, 'updated_at': now}))
+        if count == 0 and upsert:
+            count = await method(table, where, cls._prepare_data({**data, 'updated_at': now}), upsert=True)
+            # Only a row without created_at (the one just inserted) gets it, so a row someone else inserted
+            # in between keeps its own. Match on data's values for condition keys the update just changed.
+            inserted = {**conditions, **{k: data[k] for k in conditions if k in data}, 'created_at': None}
+            await method(table, cls.normalise(inserted, 'params'), cls._prepare_data({'created_at': now}))
+        return count
 
     @classmethod
     async def delete_many(cls, conditions: Dict[str, Any], cascade: bool = False) -> int:
@@ -696,6 +734,9 @@ class Model(BaseModel, metaclass=ModelMetaclass):
     async def update(self, data: Dict[str, Any]) -> int:
         """Update this record in the database and on the instance."""
         self._require_id('update')
+        for key in ('id', '_id'):
+            if key in data and str(data[key]) != str(self.id):
+                raise ValueError(f"Can't change the id of a {type(self).__name__} with update()")
         result = await self.update_one({'id': self.id}, data)
         for key, value in data.items():
             setattr(self, key, value)
@@ -736,10 +777,12 @@ class Model(BaseModel, metaclass=ModelMetaclass):
         # ponytail: cascades load and delete one related record at a time (hooks run per record);
         # batch per relationship if deep cascades get slow. On SQL a cascade runs in one transaction.
         async with (self._atomic() if cascade else nullcontext()):
-            if cascade:
+            # Follow the relationship ids as stored now, not the ones this instance may hold from an older read.
+            stored = await self.get(self.id) if cascade else None
+            if stored is not None:
                 for name, field in self._fields.items():
                     if isinstance(field, RelationshipField) and field.cascade:
-                        related = await self.fetch_related(name)
+                        related = await stored.fetch_related(name)
                         for item in (related if isinstance(related, list) else [related]):
                             if item is not None:
                                 await item.delete(cascade=True)
@@ -754,7 +797,8 @@ class Model(BaseModel, metaclass=ModelMetaclass):
         Values for names the model doesn't declare (extra columns, extra constructor kwargs) are
         included too, so exclude sensitive ones or declare the fields you expose.
         """
-        data = self.model_dump(mode='json', exclude={'password', *(exclude or ())})
+        excluded = {'password', *(exclude or ())}
+        data = self.model_dump(mode='json', exclude=excluded)
         if data.get('id') is not None:
             data['id'] = str(data['id'])
         for key, value in list(data.items()):
@@ -763,7 +807,7 @@ class Model(BaseModel, metaclass=ModelMetaclass):
             elif isinstance(value, ObjectId):
                 data[key] = str(value)
         for name, field in self._fields.items():
-            if isinstance(field, RelationshipField):
+            if isinstance(field, RelationshipField) and name not in excluded:
                 related = getattr(self, name)
                 if isinstance(related, list):
                     data[name] = [item.json() for item in related]
