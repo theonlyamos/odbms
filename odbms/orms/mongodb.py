@@ -167,20 +167,26 @@ class MongoDB(Database):
         return [str(i) if isinstance(i, ObjectId) else i for i in result.inserted_ids]
 
     @staticmethod
-    def _set(data: Dict[str, Any]) -> Dict[str, Any]:
+    def _set(data: Dict[str, Any], on_insert: Conditions = None) -> Dict[str, Any]:
         data = {k: v for k, v in data.items() if k != '_id'}
         if not data:
             raise ValueError("No data to update")
-        return {'$set': _encode(data)}
+        update = {'$set': _encode(data)}
+        extra = {k: v for k, v in (on_insert or {}).items() if k not in data and k != '_id'}
+        if extra:
+            update['$setOnInsert'] = _encode(extra)
+        return update
 
-    async def update_one(self, table: str, conditions: Conditions, data: Dict[str, Any], upsert: bool = False) -> int:
+    async def update_one(self, table: str, conditions: Conditions, data: Dict[str, Any], upsert: bool = False,
+                         on_insert: Conditions = None) -> int:
         result = await (await self._coll(table)).update_one(
-            self._filter(conditions), self._set(data), upsert=upsert, session=self._session())
+            self._filter(conditions), self._set(data, on_insert), upsert=upsert, session=self._session())
         return result.matched_count
 
-    async def update_many(self, table: str, conditions: Conditions, data: Dict[str, Any], upsert: bool = False) -> int:
+    async def update_many(self, table: str, conditions: Conditions, data: Dict[str, Any], upsert: bool = False,
+                          on_insert: Conditions = None) -> int:
         result = await (await self._coll(table)).update_many(
-            self._filter(conditions), self._set(data), upsert=upsert, session=self._session())
+            self._filter(conditions), self._set(data, on_insert), upsert=upsert, session=self._session())
         return result.matched_count
 
     async def delete_one(self, table: str, conditions: Conditions) -> int:

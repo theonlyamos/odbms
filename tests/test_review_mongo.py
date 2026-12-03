@@ -9,8 +9,10 @@ from urllib.parse import urlsplit
 import pytest
 from pymongo.errors import DuplicateKeyError, OperationFailure
 
+from conftest import backend_settings
 from models import Account, Article
-from odbms import DBMS
+from odbms import DBMS, Model
+from odbms.fields import OneToOne
 
 DB_NAME = 'odbms_test_mongo'
 
@@ -26,8 +28,9 @@ def mongo_hostport() -> str:
 
 
 @pytest.fixture
-async def mongo():
-    await DBMS.initialize_async('mongodb', host=f'mongodb://{mongo_hostport()}', database=DB_NAME)
+async def mongo(tmp_path):
+    # The run's private database (see conftest), so emptying it can't touch anyone else's data.
+    await DBMS.initialize_async(**backend_settings('mongodb', tmp_path))
     db = DBMS.Database
     for table in await db.tables():
         await db.drop_table(table)
@@ -90,6 +93,18 @@ async def test_other_unique_fields_keep_full_index(mongo):
     await mongo.insert_one(table, {'username': None})
     with pytest.raises(DuplicateKeyError):  # unchanged: a plain unique field still allows only one null
         await mongo.insert_one(table, {'username': None})
+
+
+class RmLooseLink(Model):
+    title: str = ''
+    editor = OneToOne('models.Author', unique=False, index=True)
+
+
+async def test_non_unique_one_to_one_index_keeps_plain_options(mongo):
+    await RmLooseLink.create_table_async()
+    table = RmLooseLink.table_name()
+    info = (await (await mongo._coll(table)).index_information())[f'ix_{table}_editor_id']
+    assert 'partialFilterExpression' not in info and not info.get('unique')
 
 
 async def test_failed_initialization_keeps_newer_database(tmp_path):

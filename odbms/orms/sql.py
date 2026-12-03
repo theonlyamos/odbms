@@ -225,7 +225,8 @@ class SQLDatabase(Database):
         async with self.transaction():
             return [await self.insert_one(table, row) for row in data]
 
-    async def _update(self, table: str, conditions: Conditions, data: Dict[str, Any], upsert: bool, one: bool) -> int:
+    async def _update(self, table: str, conditions: Conditions, data: Dict[str, Any], upsert: bool, one: bool,
+                      on_insert: Conditions = None) -> int:
         data = {k: v for k, v in data.items() if k not in ('id', '_id')}
         if not data:
             raise ValueError("No data to update")
@@ -236,14 +237,16 @@ class SQLDatabase(Database):
         # ponytail: update-then-insert, so two concurrent upserts with the same filter can both insert.
         # Back the filter with a unique index if that matters (the insert then fails instead).
         if count == 0 and upsert:
-            await self.insert_one(table, {**_equalities(conditions), **data})
+            await self.insert_one(table, {**_equalities(conditions), **(on_insert or {}), **data})
         return count
 
-    async def update_one(self, table: str, conditions: Conditions, data: Dict[str, Any], upsert: bool = False) -> int:
-        return await self._update(table, conditions, data, upsert, one=True)
+    async def update_one(self, table: str, conditions: Conditions, data: Dict[str, Any], upsert: bool = False,
+                         on_insert: Conditions = None) -> int:
+        return await self._update(table, conditions, data, upsert, one=True, on_insert=on_insert)
 
-    async def update_many(self, table: str, conditions: Conditions, data: Dict[str, Any], upsert: bool = False) -> int:
-        return await self._update(table, conditions, data, upsert, one=False)
+    async def update_many(self, table: str, conditions: Conditions, data: Dict[str, Any], upsert: bool = False,
+                          on_insert: Conditions = None) -> int:
+        return await self._update(table, conditions, data, upsert, one=False, on_insert=on_insert)
 
     async def delete_one(self, table: str, conditions: Conditions) -> int:
         where, params = self.where(conditions)

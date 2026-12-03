@@ -74,12 +74,17 @@ class Database:
         """Insert records and return their ids, in order."""
         raise NotImplementedError
 
-    async def update_one(self, table: str, conditions: Conditions, data: Dict[str, Any], upsert: bool = False) -> int:
-        """Update the first matching record. Returns the number of matched records (0 or 1)."""
+    async def update_one(self, table: str, conditions: Conditions, data: Dict[str, Any], upsert: bool = False,
+                         on_insert: Conditions = None) -> int:
+        """Update the first matching record. Returns the number of matched records (0 or 1).
+
+        on_insert: extra fields written only when upsert inserts a new record (like MongoDB's $setOnInsert).
+        """
         raise NotImplementedError
 
-    async def update_many(self, table: str, conditions: Conditions, data: Dict[str, Any], upsert: bool = False) -> int:
-        """Update every matching record. Returns the number of matched records."""
+    async def update_many(self, table: str, conditions: Conditions, data: Dict[str, Any], upsert: bool = False,
+                          on_insert: Conditions = None) -> int:
+        """Update every matching record. Returns the number of matched records. on_insert: see update_one()."""
         raise NotImplementedError
 
     async def delete_one(self, table: str, conditions: Conditions) -> int:

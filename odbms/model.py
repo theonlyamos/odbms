@@ -342,7 +342,7 @@ class Model(BaseModel, metaclass=ModelMetaclass):
             if field.unique or field.index:
                 key = cls._relation_key(name, field) if isinstance(field, RelationshipField) else name
                 # MongoDB counts a null/missing key as a value; let many unset one-to-one ids coexist like SQL NULLs
-                extra = {'assigned_only': True} if db.dbms == 'mongodb' and isinstance(field, OneToOne) else {}
+                extra = {'assigned_only': True} if db.dbms == 'mongodb' and isinstance(field, OneToOne) and field.unique else {}
                 await db.create_index(table, key, unique=field.unique, **extra)
 
     _create_table_async = create_table_async  # backwards compatible name
@@ -705,11 +705,9 @@ class Model(BaseModel, metaclass=ModelMetaclass):
         table, where = cls.table_name(), cls.normalise(conditions, 'params')
         count = await method(table, where, cls._prepare_data({**data, 'updated_at': now}))
         if count == 0 and upsert:
-            count = await method(table, where, cls._prepare_data({**data, 'updated_at': now}), upsert=True)
-            # Only a row without created_at (the one just inserted) gets it, so a row someone else inserted
-            # in between keeps its own. Match on data's values for condition keys the update just changed.
-            inserted = {**conditions, **{k: data[k] for k in conditions if k in data}, 'created_at': None}
-            await method(table, cls.normalise(inserted, 'params'), cls._prepare_data({'created_at': now}))
+            # created_at goes in only if this inserts, so a row someone else inserted in between keeps its own.
+            count = await method(table, where, cls._prepare_data({**data, 'updated_at': now}), upsert=True,
+                                 on_insert=cls._prepare_data({'created_at': now}))
         return count
 
     @classmethod

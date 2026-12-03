@@ -45,13 +45,21 @@ def backend_settings(name: str, tmp_path) -> dict:
 
 # backend -> (settings for the URL's database, settings for this run's private database)
 _PRIVATE: dict = {}
-_RUN_ID = uuid.uuid4().hex[:8]
+_RUN_ID = uuid.uuid4().hex
 
 
 async def _admin(settings: dict, command) -> None:
     await DBMS.initialize_async(**settings)
     try:
         await DBMS.Database.query(command)
+    finally:
+        await DBMS.disconnect_async()
+
+
+async def _tables(settings: dict) -> list:
+    await DBMS.initialize_async(**settings)
+    try:
+        return await DBMS.Database.tables()
     finally:
         await DBMS.disconnect_async()
 
@@ -70,7 +78,8 @@ def _private_database(settings: dict) -> dict:
             asyncio.run(_admin(settings, f'CREATE DATABASE "{private["database"]}"'))
         elif name == 'mysql':
             asyncio.run(_admin(settings, f'CREATE DATABASE `{private["database"]}`'))
-        # MongoDB creates the database on first write.
+        elif asyncio.run(_tables(private)):  # MongoDB creates it on first write; never adopt one with data
+            pytest.fail(f"MongoDB database {private['database']} already exists; refusing to use it")
         _PRIVATE[name] = (settings, private)
     return dict(_PRIVATE[name][1])
 

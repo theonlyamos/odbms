@@ -138,8 +138,8 @@ async def test_upsert_keeps_created_at_of_concurrent_insert(db, monkeypatch):
     await RvItem.create_table_async()
     old, original, raced = datetime(2020, 1, 1), db.update_one, []
 
-    async def racing(table, conditions, data, upsert=False):
-        count = await original(table, conditions, data, upsert=upsert)
+    async def racing(table, conditions, data, upsert=False, **kwargs):
+        count = await original(table, conditions, data, upsert=upsert, **kwargs)
         if not raced:  # right after the first (non-upsert) attempt misses, someone else inserts the record
             raced.append(await RvItem.insert({'name': 'race', 'created_at': old}))
         return count
@@ -150,6 +150,13 @@ async def test_upsert_keeps_created_at_of_concurrent_insert(db, monkeypatch):
     rows = await RvItem.find({'name': 'race'})
     assert len(rows) == 1
     assert rows[0].created_at == old and rows[0].tags == ['x']
+
+
+async def test_upsert_inserts_created_at_with_the_row(db):
+    await RvItem.create_table_async()
+    await RvItem.update_one({'name': 'fresh'}, {'tags': ['y']}, upsert=True)
+    row = await db.find_one(RvItem.table_name(), {'name': 'fresh'})  # raw row, no model defaults
+    assert row['created_at'] is not None and row['updated_at'] is not None
 
 
 # 8. sorting by id works on MongoDB too
