@@ -117,7 +117,14 @@ class SQLiteDB(SQLDatabase):
         await self._run(conn, 'COMMIT', None, False)
 
     async def _rollback(self, conn: Any) -> None:
-        await self._run(conn, 'ROLLBACK', None, False)
+        if conn.in_transaction:  # a failed COMMIT may or may not have ended it
+            await self._run(conn, 'ROLLBACK', None, False)
+
+    async def _discard_if_in_transaction(self, conn: Any) -> None:
+        # Called while the transaction still holds the connection lock, so nothing else is using it.
+        # ponytail: closing loses a ':memory:' database; only reached if ROLLBACK itself failed.
+        if conn.in_transaction and conn is self._conn:
+            await self.disconnect()
 
     async def tables(self) -> List[str]:
         rows = await self.query("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'")

@@ -2,19 +2,24 @@
 import json
 import re
 from contextlib import asynccontextmanager
-from typing import Any, List
+from typing import Any, List, Optional
 
 import asyncpg
 
 from .sql import LoopBoundPool, Result, SQLDatabase, json_default
 
-_ROW_RETURNING = re.compile(r'^\s*(SELECT|WITH|VALUES|SHOW|EXPLAIN|TABLE)\b|\bRETURNING\b', re.IGNORECASE)
+_ROW_RETURNING = re.compile(r'^\s*(SELECT|VALUES|SHOW|EXPLAIN|TABLE)\b|\bRETURNING\b', re.IGNORECASE)
+_LEADING_WITH = re.compile(r'^\s*WITH\b', re.IGNORECASE)
 # Quoted identifiers, string literals and comments, blanked out before looking for RETURNING.
 _NOISE = re.compile(r"\"(?:[^\"]|\"\")*\"|'(?:[^']|'')*'|--[^\n]*|/\*.*?\*/", re.DOTALL)
 
 
-def _returns_rows(sql: str) -> bool:
-    return _ROW_RETURNING.search(_NOISE.sub(' ', sql)) is not None
+def _returns_rows(sql: str) -> Optional[bool]:
+    """True/False when the text decides it; None for a WITH statement, which may be a plain write."""
+    sql = _NOISE.sub(' ', sql)
+    if _ROW_RETURNING.search(sql):
+        return True
+    return None if _LEADING_WITH.match(sql) else False
 
 
 def _encode_json(value: Any) -> str:
@@ -85,10 +90,19 @@ class PostgresqlDB(SQLDatabase):
             await conn.executemany(sql, params)
             return Result(None, len(params))
         args = tuple(params or ())
-        if _returns_rows(sql):
+        returns_rows = _returns_rows(sql)
+        if returns_rows is None:
+            # WITH ... UPDATE/INSERT/DELETE without RETURNING: ask the server whether it has columns.
+            stmt = await conn.prepare(sql)
+            rows = await stmt.fetch(*args)
+            if stmt.get_attributes():
+                return Result([dict(r) for r in rows], len(rows))
+            status = stmt.get_statusmsg()
+        elif returns_rows:
             rows = [dict(r) for r in await conn.fetch(sql, *args)]
             return Result(rows, len(rows))
-        status = await conn.execute(sql, *args)
+        else:
+            status = await conn.execute(sql, *args)
         last = status.rsplit(' ', 1)[-1] if status else ''
         return Result(None, int(last) if last.isdigit() else 0)
 

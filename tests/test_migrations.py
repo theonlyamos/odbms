@@ -1,5 +1,6 @@
 """JSON migrations, run against every backend."""
 import json
+import os
 
 import pytest
 
@@ -79,6 +80,17 @@ async def test_failed_migration_is_not_recorded(db, manager):
     assert await manager.applied() == []
     if db.dbms != 'mysql':  # MySQL commits DDL implicitly; the others roll it back
         assert not await db.table_exists('widgets')
+
+
+async def test_rollback_with_missing_file_keeps_history(db, manager):
+    path = manager.create_migration('widgets')
+    v1 = write(path, create_widgets(db), [{'type': 'drop_table', 'table': 'widgets'}])
+    await manager.migrate()
+    os.remove(path)
+    with pytest.raises(FileNotFoundError, match=v1):
+        await manager.rollback()
+    assert await manager.applied() == [v1]
+    assert await db.table_exists('widgets')
 
 
 async def test_unknown_operation(db, manager):

@@ -293,6 +293,48 @@ async def test_concurrent_tasks_inside_a_transaction(items, mongo_supports_trans
     assert await items.count('items', {'name': {'$like': 'g%'}}) == 10
 
 
+async def test_task_outliving_its_transaction_does_not_join_the_next(items, mongo_supports_transactions):
+    if items.dbms == 'mongodb':
+        pytest.skip('a MongoDB session is not shared across concurrent operations')
+    go = asyncio.Event()
+
+    async def late_write():
+        await go.wait()
+        await items.insert_one('items', {'name': 'late', 'qty': 1})
+
+    async with items.transaction():
+        child = asyncio.create_task(late_write())  # inherits the transaction's context
+    # The parent committed; another transaction starts and rolls back after the child's write.
+    with pytest.raises(RuntimeError):
+        async with items.transaction():
+            await items.insert_one('items', {'name': 'other', 'qty': 1})
+            go.set()
+            if items.dbms == 'sqlite':  # the child waits for this transaction to end; give it a turn
+                await asyncio.sleep(0.05)
+            else:
+                await child
+            raise RuntimeError('boom')
+    await child
+    assert await items.count('items', {'name': 'late'}) == 1
+    assert await items.count('items', {'name': 'other'}) == 0
+
+
+async def test_sqlite_failed_commit_releases_a_clean_connection(db):
+    if db.dbms != 'sqlite':
+        pytest.skip('SQLite keeps a transaction open when COMMIT fails a deferred constraint')
+    await db.query('PRAGMA foreign_keys = ON')
+    await db.query('CREATE TABLE parent (id INTEGER PRIMARY KEY)')
+    await db.query('CREATE TABLE child (id INTEGER PRIMARY KEY, parent_id INTEGER '
+                   'REFERENCES parent(id) DEFERRABLE INITIALLY DEFERRED)')
+    with pytest.raises(Exception, match='FOREIGN KEY'):
+        async with db.transaction():
+            await db.insert_one('child', {'parent_id': 99})
+    assert await db.count('child') == 0
+    async with db.transaction():  # would fail with "cannot start a transaction within a transaction"
+        await db.insert_one('parent', {'id': 1})
+    assert await db.count('parent') == 1
+
+
 async def test_explicit_transaction_api(items, mongo_supports_transactions):
     await items.begin_transaction()
     with pytest.raises(RuntimeError):
@@ -391,6 +433,12 @@ async def test_postgres_rowcount_with_returning_column_and_comment(db):
     assert await db.update_one('items', {'returning': 'a'}, {'returning': 'b'}) == 1
     assert await db.query('-- leading comment\nSELECT 1 AS one') == [{'one': 1}]
     assert await db.query("UPDATE items SET \"returning\" = 'RETURNING'") == 1
+    # A leading WITH can be a plain write (affected count) or a query (rows).
+    assert await db.query("WITH ids AS (SELECT 1 AS id) UPDATE items SET \"returning\" = 'new' "
+                          "FROM ids WHERE items.id = ids.id") == 1
+    assert await db.query('WITH t AS (SELECT 2 AS n) SELECT n FROM t') == [{'n': 2}]
+    assert await db.query("WITH ids AS (SELECT 1 AS id) UPDATE items SET \"returning\" = 'x' "
+                          'FROM ids WHERE items.id = ids.id RETURNING items.id') == [{'id': 1}]
 
 
 async def test_postgres_explicit_id_advances_sequence(db):

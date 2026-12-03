@@ -9,7 +9,7 @@ from bson import Decimal128, ObjectId
 from bson.errors import InvalidId
 from pymongo import AsyncMongoClient
 
-from ..database import Conditions, Database, Sort, normalize_sort
+from ..database import Conditions, Database, Sort, Transaction, normalize_sort
 from .sql import LoopBoundPool
 
 
@@ -81,8 +81,8 @@ class MongoDB(Database):
         return (await self._db())[table]
 
     def _session(self):
-        tx = self._tx.get()
-        return tx[0] if tx else None
+        tx = self._current_tx()
+        return tx.conn if tx else None
 
     async def connect(self) -> None:
         client = await self._client.get()
@@ -218,21 +218,25 @@ class MongoDB(Database):
 
     # Transactions ------------------------------------------------------------------
     async def begin_transaction(self) -> None:
-        if self._tx.get() is not None:
+        if self._current_tx() is not None:
             raise RuntimeError("A transaction is already in progress")
         session = (await self._client.get()).start_session()
         await session.start_transaction()
-        self._tx.set((session, None))
+        self._tx.set(Transaction(session))
 
     async def commit(self) -> None:
-        session, _ = self._pop_tx()
+        tx = self._pop_tx()
+        tx.active = False
+        session = tx.conn
         try:
             await session.commit_transaction()
         finally:
             await session.end_session()
 
     async def rollback(self) -> None:
-        session, _ = self._pop_tx()
+        tx = self._pop_tx()
+        tx.active = False
+        session = tx.conn
         try:
             await session.abort_transaction()
         finally:

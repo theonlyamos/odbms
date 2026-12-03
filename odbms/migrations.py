@@ -123,13 +123,15 @@ class MigrationManager:
     async def _rollback_to(self, target_version: str, applied: List[str]) -> List[str]:
         db = self._db()
         by_version = {m['version']: m for m in self.load()}
+        to_undo = [v for v in reversed(applied) if v > target_version]
+        missing = [v for v in to_undo if v not in by_version]
+        if missing:
+            # Deleting the history row without running 'down' would leave the schema change in place.
+            raise FileNotFoundError(f"Can't roll back: migration file(s) missing for {', '.join(missing)}")
         undone = []
-        for version in reversed(applied):
-            if version <= target_version:
-                break
+        for version in to_undo:
             async with self._atomic(db):
-                if version in by_version:
-                    await self._apply(by_version[version], 'down')
+                await self._apply(by_version[version], 'down')
                 await db.delete_one(MIGRATIONS_TABLE, {'version': version})
             undone.append(version)
         return undone

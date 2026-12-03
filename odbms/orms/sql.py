@@ -15,7 +15,7 @@ from typing import Any, Dict, List, Optional, Tuple, Union
 from bson import ObjectId
 from pydantic import BaseModel
 
-from ..database import Conditions, Database, Sort, normalize_sort
+from ..database import Conditions, Database, Sort, Transaction, normalize_sort
 from ..query_utils import SQLIdentifier
 
 _COMPARISONS = {'$eq': '=', '$lt': '<', '$lte': '<=', '$gt': '>', '$gte': '>='}
@@ -168,11 +168,12 @@ class SQLDatabase(Database):
             sql = self._prepare(sql)
         if isinstance(params, list) and not many:
             params = tuple(params)
-        tx = self._tx.get()
+        tx = self._current_tx()
         if tx is not None:
             # Tasks spawned inside a transaction inherit it; one statement at a time on its connection.
-            async with tx[2]:
-                return await self._run(tx[0], sql, params or None, many)
+            async with tx.lock:
+                if tx.active:  # re-checked under the lock: commit/rollback may have run meanwhile
+                    return await self._run(tx.conn, sql, params or None, many)
         async with self._connection() as conn:
             return await self._run(conn, sql, params or None, many)
 
@@ -287,7 +288,7 @@ class SQLDatabase(Database):
 
     # Transactions ------------------------------------------------------------------
     async def begin_transaction(self) -> None:
-        if self._tx.get() is not None:
+        if self._current_tx() is not None:
             raise RuntimeError("A transaction is already in progress")
         cm = self._connection()
         conn = await cm.__aenter__()
@@ -296,21 +297,35 @@ class SQLDatabase(Database):
         except BaseException as exc:
             await cm.__aexit__(type(exc), exc, exc.__traceback__)
             raise
-        self._tx.set((conn, cm, asyncio.Lock()))
+        self._tx.set(Transaction(conn, cm))
 
     async def commit(self) -> None:
-        conn, cm, _ = self._pop_tx()
-        try:
-            await self._commit(conn)
-        finally:
-            await cm.__aexit__(None, None, None)
+        await self._end(self._pop_tx(), commit=True)
 
     async def rollback(self) -> None:
-        conn, cm, _ = self._pop_tx()
-        try:
-            await self._rollback(conn)
-        finally:
-            await cm.__aexit__(None, None, None)
+        await self._end(self._pop_tx(), commit=False)
+
+    async def _end(self, tx: Transaction, commit: bool) -> None:
+        # Under the statement lock: in-flight statements from child tasks finish first, and later
+        # ones see the transaction inactive and get their own connection.
+        async with tx.lock:
+            tx.active = False
+            try:
+                if commit:
+                    await self._commit(tx.conn)
+                else:
+                    await self._rollback(tx.conn)
+            except BaseException:
+                # A failed COMMIT (e.g. a deferred foreign key) can leave the transaction open on
+                # SQLite; never hand that connection to the next caller.
+                try:
+                    await self._rollback(tx.conn)
+                except Exception:
+                    pass
+                await self._discard_if_in_transaction(tx.conn)
+                raise
+            finally:
+                await tx.cm.__aexit__(None, None, None)
 
     def _one_row(self, table: str, conditions: Conditions, where: str) -> str:
         # An id lookup hits at most one row through the primary key: no row-limiting subquery needed
@@ -344,6 +359,12 @@ class SQLDatabase(Database):
 
     async def _rollback(self, conn: Any) -> None:
         raise NotImplementedError
+
+    async def _discard_if_in_transaction(self, conn: Any) -> None:
+        """Close conn if it is still inside a transaction after a failed commit/rollback.
+
+        No-op by default: asyncpg and aiomysql pools roll back or close such connections on release.
+        """
 
 
 class LoopBoundPool:

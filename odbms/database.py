@@ -1,4 +1,5 @@
 """Abstract database interface shared by every backend."""
+import asyncio
 import contextvars
 from contextlib import asynccontextmanager
 from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
@@ -122,7 +123,7 @@ class Database:
 
         Nested use joins the outer transaction.
         """
-        if self._tx.get() is not None:
+        if self._current_tx() is not None:
             yield
             return
         await self.begin_transaction()
@@ -134,9 +135,28 @@ class Database:
         else:
             await self.commit()
 
-    def _pop_tx(self):
+    def _current_tx(self) -> Optional['Transaction']:
+        """The transaction this task runs in, if it is still open.
+
+        Tasks created inside a transaction inherit it through the ContextVar; once it commits or
+        rolls back it is marked inactive, so a task that outlives it runs as if there were none.
+        """
         tx = self._tx.get()
+        return tx if tx is not None and tx.active else None
+
+    def _pop_tx(self) -> 'Transaction':
+        tx = self._current_tx()
         if tx is None:
             raise RuntimeError("No transaction in progress")
         self._tx.set(None)
         return tx
+
+
+class Transaction:
+    """State shared by a transaction's task and every task it spawned (see Database._current_tx)."""
+
+    def __init__(self, conn: Any, cm: Any = None):
+        self.conn = conn  # driver connection, or the MongoDB session
+        self.cm = cm  # context manager holding the connection until the transaction ends
+        self.lock = asyncio.Lock()  # one statement at a time; commit/rollback wait for it too
+        self.active = True
