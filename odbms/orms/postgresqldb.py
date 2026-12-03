@@ -61,22 +61,41 @@ class PostgresqlDB(SQLDatabase):
         return re.sub(r'%s', lambda _: f'${next(counter)}', sql)
 
     def _first_row(self, table: str, where: str) -> str:
-        # FOR UPDATE locks the row first. ponytail: a row moved by a concurrent update can still be
-        # missed (the outer scan keeps its snapshot); id lookups skip this path (see _one_row).
-        return f' WHERE ctid IN (SELECT ctid FROM {self.q(table)}{where} LIMIT 1 FOR UPDATE)'
+        # FOR UPDATE locks the row first. ctid is only unique within one table, so on a partitioned
+        # table it's paired with tableoid. ponytail: a row moved by a concurrent update can still be
+        # missed (the outer scan keeps its snapshot); id-keyed lookups skip this path (see _one_row).
+        return (f' WHERE (tableoid, ctid) IN (SELECT tableoid, ctid FROM {self.q(table)}{where}'
+                f' LIMIT 1 FOR UPDATE)')
+
+    async def _primary_key(self, table: str) -> List[str]:
+        rows = await self.query(
+            'SELECT a.attname AS name FROM pg_index i JOIN pg_attribute a '
+            'ON a.attrelid = i.indrelid AND a.attnum = ANY(i.indkey) '
+            'WHERE i.indrelid = to_regclass($1) AND i.indisprimary', [self.q(table)])
+        return [r['name'] for r in rows]
 
     async def _insert(self, sql: str, params: List[Any], data: dict) -> Any:
         rows = (await self._execute(sql + ' RETURNING *', params)).rows
         return rows[0].get('id') if rows else None
 
     async def insert_one(self, table: str, data: dict) -> Any:
+        if not (isinstance(data.get('id'), int) and data['id'] >= 1):
+            return await super().insert_one(table, data)  # ids below 1 can't collide with generated ones
+        # An explicit id doesn't advance the identity sequence; move it to the new id when that is
+        # ahead of it, so later generated ids don't collide. Every insert into the table holds ROW
+        # EXCLUSIVE, so SHARE ROW EXCLUSIVE waits for in-flight inserts and holds off new ones (generated
+        # or explicit) until commit: nothing can take a sequence value between the check and setval(),
+        # so the sequence never moves back. Reads aren't blocked. (No-op for tables without an id sequence.)
+        # The INSERT stays outside this transaction so asyncpg can still re-prepare it after DDL.
+        # ponytail: a generated insert can still take this id between the INSERT and the lock (it then
+        # fails on the key); nextval() called directly, not through an insert, isn't held off.
         new_id = await super().insert_one(table, data)
-        if isinstance(data.get('id'), int):
-            # An explicit id doesn't advance the identity sequence; move it past the new id so later
-            # generated ids don't collide. (No-op for tables without an id sequence.)
+        async with self.transaction():
+            await self._execute(f'LOCK TABLE {self.q(table)} IN SHARE ROW EXCLUSIVE MODE')
             await self._execute(
-                f'SELECT setval(s, GREATEST((SELECT MAX({self.q("id")}) FROM {self.q(table)}), nextval(s) - 1)) '
-                f"FROM pg_get_serial_sequence(%s, 'id') AS s", [self.q(table)])
+                "SELECT setval(s, %s::bigint) FROM pg_get_serial_sequence(%s, 'id') AS s "
+                'WHERE %s::bigint > COALESCE(pg_sequence_last_value(s::regclass), 0)',
+                [data['id'], self.q(table), data['id']])
         return new_id
 
     @asynccontextmanager

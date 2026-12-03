@@ -44,6 +44,12 @@ class MysqlDB(SQLDatabase):
     def _first_row(self, table: str, where: str) -> str:
         return f'{where} LIMIT 1'
 
+    async def _primary_key(self, table: str) -> List[str]:
+        rows = await self.query(
+            'SELECT column_name AS name FROM information_schema.key_column_usage WHERE table_schema = DATABASE() '
+            "AND table_name = %s AND constraint_name = 'PRIMARY' ORDER BY ordinal_position", [table])
+        return [r['name'] for r in rows]
+
     def _insert_defaults_sql(self, table: str) -> str:
         return f'INSERT INTO {self.q(table)} () VALUES ()'
 
