@@ -62,7 +62,7 @@ Fields are ordinary type hints. `id`, `created_at` and `updated_at` are added fo
 |---|---|---|---|
 | `str` | TEXT | TEXT | TEXT (VARCHAR for indexed/`max_length` fields) |
 | `int` / `float` / `bool` | INTEGER / REAL / BOOLEAN | BIGINT / DOUBLE PRECISION / BOOLEAN | BIGINT / DOUBLE / BOOLEAN |
-| `Decimal` | NUMERIC | NUMERIC | DECIMAL(30,10) |
+| `Decimal` | TEXT (exact) | NUMERIC | DECIMAL(30,10) |
 | `datetime` / `date` | TIMESTAMP / DATE (ISO text) | TIMESTAMP / DATE | DATETIME(6) / DATE |
 | `list`, `dict`, Pydantic model | TEXT (JSON) | JSONB | JSON |
 | `Enum` | its value's type | its value's type | its value's type |
@@ -214,6 +214,13 @@ odbms sqlite --database app.db
 - `find(limit=0)` returns no records on every backend (MongoDB used to treat 0 as "no limit").
 - Adding a field to a model adds the column on the next `create_table()` and fills existing rows with the field's
   default. A required field without a default is refused while the table has rows.
+- Default table names are now snake_case: 0.5 named `UserProfile`'s table `userprofiles`, 0.6 looks for
+  `user_profiles`. Single-word class names (`User` → `users`) are unchanged. For each multi-word model, either
+  keep the old table by setting `__table_name__ = 'userprofiles'` on the class, or rename the table once
+  (SQL: `ALTER TABLE userprofiles RENAME TO user_profiles;` MongoDB:
+  `db.userprofiles.renameCollection('user_profiles')`) before running 0.6.
+- SQLite `Decimal` columns are created as `TEXT` so values keep every digit. Columns created by 0.5 as
+  `NUMERIC` still round values through a float; recreate those tables to store them exactly.
 - `update_*` return the number of *matched* records on every backend.
 - `alter_table()` no longer drops columns you didn't mention; pass `drop=[...]` explicitly.
 - `MigrationManager.migrate()` and `rollback()` are now coroutines. The `add_column` operation takes
