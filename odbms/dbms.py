@@ -18,14 +18,18 @@ class DBMS:
     @classmethod
     def initialize(cls, dbms: str, host: str = 'localhost', port: Optional[int] = None,
                    username: Optional[str] = None, password: Optional[str] = None,
-                   database: str = 'runit', **options: Any) -> None:
+                   database: Optional[str] = None, **options: Any) -> None:
         """Configure the database. Safe to call from sync or async code.
+
+        database defaults to 'runit' (for MongoDB: the connection string's database, else 'runit').
 
         Server connections are opened lazily on first use, inside whichever event loop runs
         the query. Use initialize_async() to connect immediately and fail fast.
         Extra options: min_size, max_size, connect_timeout; for MongoDB, options={...}
         is passed to AsyncMongoClient.
         """
+        if dbms != 'mongodb':
+            database = database or 'runit'
         if dbms == 'sqlite':
             db = SQLiteDB(database=database, **options)
         elif dbms == 'postgresql':
@@ -47,16 +51,18 @@ class DBMS:
     @classmethod
     async def initialize_async(cls, dbms: str, host: str = 'localhost', port: Optional[int] = None,
                                username: Optional[str] = None, password: Optional[str] = None,
-                               database: str = 'runit', **options: Any) -> None:
+                               database: Optional[str] = None, **options: Any) -> None:
         """Configure the database and connect now, raising if the server can't be reached."""
         cls.initialize(dbms, host, port, username, password, database, **options)
+        db = cls.Database
         try:
-            await cls.Database.connect()
+            await db.connect()
         except BaseException:
             try:
-                await cls.Database.disconnect()  # don't leak a half-open client/pool
+                await db.disconnect()  # don't leak a half-open client/pool
             finally:
-                cls.Database, cls._initialized = None, False
+                if cls.Database is db:  # a newer initialize() may have replaced it meanwhile
+                    cls.Database, cls._initialized = None, False
             raise
 
     @classmethod

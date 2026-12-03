@@ -1,0 +1,109 @@
+"""Regression tests for the second review's MongoDB and DBMS findings.
+
+Uses its own database names (odbms_test_mongo*) so it doesn't clash with tests sharing the server.
+"""
+import asyncio
+import os
+from urllib.parse import urlsplit
+
+import pytest
+from pymongo.errors import DuplicateKeyError, OperationFailure
+
+from models import Account, Article
+from odbms import DBMS
+
+DB_NAME = 'odbms_test_mongo'
+
+
+def mongo_hostport() -> str:
+    url = os.environ.get('ODBMS_TEST_MONGODB_URL')
+    if not url:
+        if os.environ.get('ODBMS_TEST_REQUIRE_ALL'):
+            pytest.fail('ODBMS_TEST_MONGODB_URL is not set')
+        pytest.skip('set ODBMS_TEST_MONGODB_URL to run mongodb tests')
+    parts = urlsplit(url)
+    return f'{parts.hostname or "localhost"}:{parts.port or 27017}'
+
+
+@pytest.fixture
+async def mongo():
+    await DBMS.initialize_async('mongodb', host=f'mongodb://{mongo_hostport()}', database=DB_NAME)
+    db = DBMS.Database
+    for table in await db.tables():
+        await db.drop_table(table)
+    yield db
+    for table in await db.tables():
+        await db.drop_table(table)
+    await DBMS.disconnect_async()
+
+
+async def test_uri_database_used_when_no_database_given():
+    await DBMS.initialize_async('mongodb', host=f'mongodb://{mongo_hostport()}/{DB_NAME}_uri')
+    try:
+        assert (await DBMS.Database._db()).name == f'{DB_NAME}_uri'
+    finally:
+        await DBMS.disconnect_async()
+
+
+async def test_explicit_database_beats_uri_and_default_stays_runit():
+    await DBMS.initialize_async('mongodb', host=f'mongodb://{mongo_hostport()}/{DB_NAME}_uri', database=DB_NAME)
+    try:
+        assert (await DBMS.Database._db()).name == DB_NAME
+    finally:
+        await DBMS.disconnect_async()
+    DBMS.initialize('mongodb', host=f'mongodb://{mongo_hostport()}')
+    try:
+        assert (await DBMS.Database._db()).name == 'runit'
+    finally:
+        await DBMS.disconnect_async()
+
+
+async def test_drop_table_inside_transaction_is_rolled_back(mongo):
+    hello = await mongo.query({'hello': 1})
+    if 'setName' not in hello:
+        pytest.skip('MongoDB transactions need a replica set')
+    await mongo.insert_one('keep_me', {'name': 'a'})
+    # MongoDB refuses 'drop' inside a transaction; before the fix it ran outside it and survived rollback.
+    with pytest.raises(OperationFailure) as err:
+        async with mongo.transaction():
+            await mongo.drop_table('keep_me')
+    assert err.value.code == 263  # OperationNotSupportedInTransaction
+    assert await mongo.count('keep_me') == 1
+
+
+async def test_one_to_one_unique_index_allows_unset_ids_only(mongo):
+    await Article.create_table_async()
+    table = Article.table_name()
+    await mongo.insert_one(table, {'title': 'a', 'editor_id': None})
+    await mongo.insert_one(table, {'title': 'b', 'editor_id': None})
+    await mongo.insert_one(table, {'title': 'c'})
+    await mongo.insert_one(table, {'title': 'd', 'editor_id': 'e1'})
+    with pytest.raises(DuplicateKeyError):  # assigned ids stay unique
+        await mongo.insert_one(table, {'title': 'e', 'editor_id': 'e1'})
+
+
+async def test_other_unique_fields_keep_full_index(mongo):
+    await Account.create_table_async()
+    table = Account.table_name()
+    info = await (await mongo._coll(table)).index_information()
+    assert 'partialFilterExpression' not in info[f'uq_{table}_username']
+    await mongo.insert_one(table, {'username': None})
+    with pytest.raises(DuplicateKeyError):  # unchanged: a plain unique field still allows only one null
+        await mongo.insert_one(table, {'username': None})
+
+
+async def test_failed_initialization_keeps_newer_database(tmp_path):
+    # An unreachable server: connect() fails after the server selection timeout.
+    failing = asyncio.ensure_future(DBMS.initialize_async(
+        'mongodb', host='127.0.0.1', port=1, database=DB_NAME, options={'serverSelectionTimeoutMS': 500}))
+    await asyncio.sleep(0.05)
+    await DBMS.initialize_async('sqlite', database=str(tmp_path / 'newer.db'))
+    newer = DBMS.Database
+    try:
+        with pytest.raises(Exception):
+            await failing
+        assert DBMS.Database is newer
+        assert DBMS.is_connected()
+        await newer.query('SELECT 1')  # still open and usable
+    finally:
+        await DBMS.disconnect_async()
