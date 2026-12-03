@@ -1,6 +1,7 @@
 """Small in-process TTL/LRU cache for query results."""
 import hashlib
 import inspect
+import itertools
 import json
 import re
 import threading
@@ -10,6 +11,7 @@ from functools import wraps
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 _MISS = object()
+_decorations = itertools.count()
 
 
 class QueryCache:
@@ -28,12 +30,16 @@ class QueryCache:
                     instance._cache_lock = threading.RLock()
                     instance._default_ttl = 300.0
                     instance._max_size = 1000
+                    # Bumped by invalidate()/clear() so a read that raced a write doesn't store its stale result.
+                    instance._generations: Dict[str, int] = {}
+                    instance._epoch = 0
                     cls._instance = instance
         return cls._instance
 
     @staticmethod
     def _generate_key(query: str, params: Any = ()) -> str:
-        data = f"{query}:{json.dumps(params, sort_keys=True, default=str)}"
+        # No sort_keys: dict order can matter (sort={'a': 1, 'b': -1} != {'b': -1, 'a': 1}).
+        data = f"{query}:{json.dumps(params, default=str)}"
         return hashlib.sha256(data.encode()).hexdigest()
 
     def _lookup(self, query: str, params: Any = ()) -> Any:
@@ -67,13 +73,19 @@ class QueryCache:
         """Drop entries whose query mentions table (as a whole word). Returns how many were dropped."""
         pattern = re.compile(rf'(?<![\w]){re.escape(table)}(?![\w])', re.IGNORECASE)
         with self._cache_lock:
+            self._generations[table.lower()] = self._generations.get(table.lower(), 0) + 1
             stale = [k for k, entry in self._cache.items() if pattern.search(entry[3])]
             for key in stale:
                 del self._cache[key]
             return len(stale)
 
+    def _generation(self, table: Optional[str]) -> Tuple[int, int]:
+        with self._cache_lock:
+            return self._epoch, self._generations.get((table or '').lower(), 0)
+
     def clear(self) -> None:
         with self._cache_lock:
+            self._epoch += 1
             self._cache.clear()
 
     def configure(self, max_size: Optional[int] = None, default_ttl: Optional[float] = None) -> None:
@@ -99,17 +111,24 @@ def cached_query(ttl: Optional[float] = None, skip_tables: Optional[List[str]] =
 
     def decorator(func: Callable) -> Callable:
         cache = QueryCache()
+        # Two functions made by one factory share module and qualname; the number keeps their entries apart.
+        namespace = f"{func.__module__}.{func.__qualname__}#{next(_decorations)}"
 
         def key_parts(args: tuple, kwargs: dict) -> Tuple[Optional[str], str, Any, list]:
             table = kwargs.get('table')
             if table is None:
                 table = next((a for a in args if isinstance(a, str)), None)
-            text = f"{func.__module__}.{func.__qualname__} {table or ''}"
+            text = f"{namespace} {table or ''}"
             # Other objects (e.g. self) key by identity; the entry keeps them alive so the id can't be reused.
             plain = (str, int, float, bool, type(None), list, tuple, dict)
             objects = [a for a in args if not isinstance(a, plain)]
             params = [a if isinstance(a, plain) else f'{type(a).__qualname__}@{id(a)}' for a in args]
             return table, text, [params, kwargs], objects
+
+        def store(table, generation, text, params, result, objects):
+            with cache._cache_lock:
+                if cache._generation(table) == generation:  # else a write invalidated it while we read
+                    cache.set(text, params, result, ttl, _keep=objects)
 
         if inspect.iscoroutinefunction(func):
             @wraps(func)
@@ -119,8 +138,9 @@ def cached_query(ttl: Optional[float] = None, skip_tables: Optional[List[str]] =
                     return await func(*args, **kwargs)
                 result = cache._lookup(text, params)
                 if result is _MISS:
+                    generation = cache._generation(table)
                     result = await func(*args, **kwargs)
-                    cache.set(text, params, result, ttl, _keep=objects)
+                    store(table, generation, text, params, result, objects)
                 return result
             return async_wrapper
 
@@ -131,8 +151,9 @@ def cached_query(ttl: Optional[float] = None, skip_tables: Optional[List[str]] =
                 return func(*args, **kwargs)
             result = cache._lookup(text, params)
             if result is _MISS:
+                generation = cache._generation(table)
                 result = func(*args, **kwargs)
-                cache.set(text, params, result, ttl, _keep=objects)
+                store(table, generation, text, params, result, objects)
             return result
         return sync_wrapper
 

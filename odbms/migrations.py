@@ -67,10 +67,18 @@ class MigrationManager:
         rows = await self._db().find(MIGRATIONS_TABLE, sort='version')
         return [row['version'] for row in rows]
 
+    @staticmethod
+    def _check(migrations: List[Dict[str, Any]], direction: str) -> None:
+        """Refuse a migration whose direction has no 'operations' list (an empty list is fine)."""
+        for m in migrations:
+            ops = m.get(direction)
+            if not isinstance(ops, dict) or not isinstance(ops.get('operations'), list):
+                raise ValueError(f"Migration {m.get('version')} needs a '{direction}': {{'operations': [...]}} list")
+
     async def _apply(self, migration: Dict[str, Any], direction: str) -> None:
         db = self._db()
         mongo = db.dbms == 'mongodb'
-        for op in migration.get(direction, {}).get('operations', []):
+        for op in migration[direction]['operations']:
             kind = op['type']
             if kind == 'create_table' and not mongo:
                 cols = ', '.join(f"{db.q(c['name'])} {c['type']}" for c in op['columns'])
@@ -105,13 +113,12 @@ class MigrationManager:
         if target_version is not None and target_version in applied:
             return await self._rollback_to(target_version, applied)
         db = self._db()
+        pending = [m for m in self.load() if m['version'] not in applied
+                   and (target_version is None or m['version'] <= target_version)]
+        self._check(pending, 'up')
         done = []
-        for migration in self.load():
+        for migration in pending:
             version = migration['version']
-            if version in applied:
-                continue
-            if target_version is not None and version > target_version:
-                break
             async with self._atomic(db):
                 await self._apply(migration, 'up')
                 await db.insert_one(MIGRATIONS_TABLE, {'version': version,
@@ -128,6 +135,7 @@ class MigrationManager:
         if missing:
             # Deleting the history row without running 'down' would leave the schema change in place.
             raise FileNotFoundError(f"Can't roll back: migration file(s) missing for {', '.join(missing)}")
+        self._check([by_version[v] for v in to_undo], 'down')
         undone = []
         for version in to_undo:
             async with self._atomic(db):

@@ -1,6 +1,7 @@
 """DBMS setup/teardown, including use from plain synchronous code."""
 import asyncio
 import gc
+import os
 import warnings
 
 import pytest
@@ -71,7 +72,8 @@ async def test_failed_first_connection_is_retried(settings):
 async def test_mongodb_connection_string(settings):
     if settings['dbms'] != 'mongodb':
         pytest.skip('MongoDB only')
-    uri = f"mongodb://{settings['host']}:{settings['port']}/"
+    # The URL as given, so query options such as directConnection=true still apply.
+    uri = os.environ['ODBMS_TEST_MONGODB_URL']
     await DBMS.initialize_async('mongodb', host=uri, database=settings['database'])
     assert (await DBMS.Database.query({'ping': 1}))['ok'] == 1
     await DBMS.disconnect_async()

@@ -1,22 +1,23 @@
 # Test databases matching the URLs in tests/conftest.py:
 #   docker compose -f docker-compose.test.yml up -d
 #   ODBMS_TEST_POSTGRESQL_URL=postgresql://odbms:secret@localhost:55432/odbms_test \
-#   ODBMS_TEST_MYSQL_URL=mysql://odbms:secret@localhost:53306/odbms_test \
+#   ODBMS_TEST_MYSQL_URL=mysql://root:secret@localhost:53306/odbms_test \
+# (root for MySQL: the suite creates and drops a private database per run; see tests/conftest.py)
 #   ODBMS_TEST_MONGODB_URL=mongodb://localhost:57017/odbms_test?directConnection=true \
 #   pytest
 services:
   postgres:
     image: postgres:18
     environment: {POSTGRES_USER: odbms, POSTGRES_PASSWORD: secret, POSTGRES_DB: odbms_test}
-    ports: ["55432:5432"]
+    ports: ["127.0.0.1:55432:5432"]
   mysql:
     image: mysql:9
     environment: {MYSQL_USER: odbms, MYSQL_PASSWORD: secret, MYSQL_DATABASE: odbms_test, MYSQL_ROOT_PASSWORD: secret}
-    ports: ["53306:3306"]
+    ports: ["127.0.0.1:53306:3306"]
   mongo:
     image: mongo:8
     command: ["--replSet", "rs0", "--bind_ip_all"]  # replica set: needed for transactions
-    ports: ["57017:27017"]
+    ports: ["127.0.0.1:57017:27017"]
     healthcheck:
       test: ["CMD", "mongosh", "--quiet", "--eval", "try { rs.status() } catch (e) { rs.initiate({_id: 'rs0', members: [{_id: 0, host: 'localhost:27017'}]}) }"]
       interval: 5s
