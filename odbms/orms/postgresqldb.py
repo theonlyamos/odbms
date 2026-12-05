@@ -104,6 +104,11 @@ class PostgresqlDB(SQLDatabase):
         return rows[0]['id'] if rows else None
 
     async def insert_one(self, table: str, data: dict) -> Any:
+        # Pinned: the catalog lookups and the INSERT run in the transaction the call started in, or fail.
+        with self._pin():
+            return await self._insert_one(table, data)
+
+    async def _insert_one(self, table: str, data: dict) -> Any:
         # ids below 1 can't collide with generated ones; without an identity/serial sequence nothing can.
         explicit = isinstance(data.get('id'), int) and data['id'] >= 1
         seq = await self._sequence(table) if explicit else None

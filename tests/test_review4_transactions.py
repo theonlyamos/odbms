@@ -185,3 +185,33 @@ async def test_mongo_table_listing_is_refused_inside_a_transaction(db, mongo_sup
     finally:
         await db.commit()
     assert await db.table_exists('te_new')
+
+
+# Codex on d35747a: a model save with an explicit, unstored id keeps its UPDATE and fallback INSERT together
+@pytest.mark.parametrize('backend_name', SQL)
+async def test_explicit_id_save_fails_once_its_transaction_ends(db, monkeypatch):
+    await R4Item.create_table_async()
+    reached, release = gate_after(monkeypatch, db, 'update_one')
+    await db.begin_transaction()
+    child = asyncio.ensure_future(R4Item(id=7, name='x').save())
+    await asyncio.wait_for(reached.wait(), 5)  # the UPDATE missed; the INSERT comes next
+    await db.rollback()
+    release.set()
+    with pytest.raises(RuntimeError, match='transaction'):
+        await asyncio.wait_for(child, 5)
+    assert await R4Item.count({'id': 7}) == 0  # used to be inserted in autocommit
+
+
+# Codex on d35747a: PostgreSQL's catalog lookup and its INSERT share the transaction, or the insert fails
+@pytest.mark.parametrize('backend_name', ['postgresql'])
+async def test_pg_insert_fails_once_its_transaction_ends(db, monkeypatch):
+    await db.query(f'CREATE TABLE pi (id {PK[db.dbms]}, v INTEGER)')
+    reached, release = gate_after(monkeypatch, db, 'query', lambda sql, *_: 'pg_attribute' in sql)
+    await db.begin_transaction()
+    child = asyncio.ensure_future(db.insert_one('pi', {'v': 1}))
+    await asyncio.wait_for(reached.wait(), 5)  # the id-column lookup is done; the INSERT comes next
+    await db.rollback()
+    release.set()
+    with pytest.raises(RuntimeError, match='transaction'):
+        await asyncio.wait_for(child, 5)
+    assert await db.count('pi') == 0  # used to be inserted in autocommit

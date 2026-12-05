@@ -832,15 +832,17 @@ class Model(BaseModel, metaclass=ModelMetaclass):
             self.updated_at = datetime.now()
             data = self._prepare_data(self.model_dump())
             where = self.normalise({'id': self.id}, 'params')
-            if not await db.update_one(table, where, data):  # an explicit id that isn't stored yet
-                try:
-                    new_id = await db.insert_one(table, data)
-                    if new_id is not None:  # the id as stored: MySQL's AUTO_INCREMENT replaces an explicit 0
-                        self.id = new_id
-                except Exception:
-                    # A concurrent save inserted the same id first: update that row instead.
-                    if not await db.update_one(table, where, data):
-                        raise
+            # Pinned (SQL): the UPDATE, fallback INSERT and retry stay in the transaction the save started in.
+            with getattr(db, '_pin', nullcontext)():
+                if not await db.update_one(table, where, data):  # an explicit id that isn't stored yet
+                    try:
+                        new_id = await db.insert_one(table, data)
+                        if new_id is not None:  # the id as stored: MySQL's AUTO_INCREMENT replaces an explicit 0
+                            self.id = new_id
+                    except Exception:
+                        # A concurrent save inserted the same id first: update that row instead.
+                        if not await db.update_one(table, where, data):
+                            raise
         else:
             new_id = await db.insert_one(table, self._prepare_data(self.model_dump()))
             self.id = new_id
