@@ -1,6 +1,6 @@
 from setuptools import setup, find_packages
 
-VERSION = '0.6.1'
+VERSION = '0.6.2'
 
 with open('README.md', 'rt', encoding='utf-8') as file:
     description = file.read()
