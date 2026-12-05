@@ -201,3 +201,13 @@ async def test_enum_and_decimal_round_trip(db):
     loaded = await RvItem.get(item.id)
     assert loaded.stage is RvStage.DONE
     assert loaded.amount == exact
+
+
+async def test_decimal_range_filters_compare_numerically(db):
+    await RvItem.create_table_async()
+    for amount in ('9', '10', '100'):
+        await RvItem(name=amount, amount=Decimal(amount)).save()
+    names = lambda items: sorted(i.name for i in items)
+    assert names(await RvItem.find({'amount': {'$gt': Decimal('9')}})) == ['10', '100']
+    assert names(await RvItem.find({'amount': {'$lt': Decimal('10')}})) == ['9']
+    assert names(await RvItem.find({'amount': {'$gte': Decimal('10'), '$lte': Decimal('100')}})) == ['10', '100']

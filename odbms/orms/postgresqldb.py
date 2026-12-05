@@ -87,11 +87,17 @@ class PostgresqlDB(SQLDatabase):
         # or explicit) until commit: nothing can take a sequence value between the check and setval(),
         # so the sequence never moves back. Reads aren't blocked. (No-op for tables without an id sequence.)
         # The INSERT stays outside this transaction so asyncpg can still re-prepare it after DDL.
+        # Inside an outer transaction the INSERT's ROW EXCLUSIVE is held to commit, so locking after it
+        # would be an upgrade that deadlocks two such transactions: lock first there.
         # ponytail: a generated insert can still take this id between the INSERT and the lock (it then
-        # fails on the key); nextval() called directly, not through an insert, isn't held off.
-        new_id = await super().insert_one(table, data)
+        # fails on the key); nextval() called directly, not through an insert, isn't held off; a
+        # transaction that already wrote to this table can still deadlock (PostgreSQL aborts one).
+        in_tx = self._current_tx() is not None
+        new_id = None if in_tx else await super().insert_one(table, data)
         async with self.transaction():
             await self._execute(f'LOCK TABLE {self.q(table)} IN SHARE ROW EXCLUSIVE MODE')
+            if in_tx:
+                new_id = await super().insert_one(table, data)
             await self._execute(
                 "SELECT setval(s, %s::bigint) FROM pg_get_serial_sequence(%s, 'id') AS s "
                 'WHERE %s::bigint > COALESCE(pg_sequence_last_value(s::regclass), 0)',

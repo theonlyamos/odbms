@@ -89,6 +89,10 @@ class SQLiteDB(SQLDatabase):
             # Rows may hold 'YYYY-MM-DDTHH:MM:SS' or 0.5's 'YYYY-MM-DD HH:MM:SS'; compare in the 'T'
             # layout adapt() binds. ponytail: the REPLACE() skips an index on the column.
             col = f"REPLACE({col}, ' ', 'T')"
+        elif op in ('$lt', '$lte', '$gt', '$gte') and isinstance(value, Decimal):
+            # Decimals are stored as TEXT (exact); compare them as numbers, not strings. The CAST's
+            # NUMERIC affinity converts the bound text too. ponytail: compares as REAL past ~15 digits.
+            col = f'CAST({col} AS NUMERIC)'
         return super()._operator(col, op, value)
 
     async def _primary_key(self, table: str) -> List[str]:

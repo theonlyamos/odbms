@@ -210,8 +210,8 @@ class Model(BaseModel, metaclass=ModelMetaclass):
             decoded = json.loads(value)
         except (json.JSONDecodeError, TypeError):
             decoded = value
-        if is_list and isinstance(decoded, (str, int, float, bool)):
-            # Legacy (0.5) rows stored lists as 'a::b::c'; a single element ('5', 'true') isn't JSON for a list.
+        if is_list and not isinstance(decoded, list):
+            # Legacy (0.5) rows stored lists as 'a::b::c'; a single element ('5', 'null', '{}') isn't JSON for a list.
             return value.split('::')
         return decoded
 

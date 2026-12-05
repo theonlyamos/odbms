@@ -187,6 +187,17 @@ async def test_postgres_sequence_advance_is_serialised_with_other_inserts(db):
     assert await db.insert_one('seq2', {'v': 1}) == 101
 
 
+@pytest.mark.parametrize('backend_name', ['postgresql'])
+async def test_postgres_concurrent_explicit_id_transactions_do_not_deadlock(db):
+    await db.query(f'CREATE TABLE seq3 (id {PK[db.dbms]}, v INTEGER)')
+    # insert_many opens a transaction; both INSERTs used to take ROW EXCLUSIVE before either LOCK.
+    for base in range(10, 60, 10):
+        await asyncio.gather(db.insert_many('seq3', [{'id': base + 1, 'v': 0}]),
+                             db.insert_many('seq3', [{'id': base + 2, 'v': 0}]))
+    assert await db.count('seq3') == 10
+    assert await db.insert_one('seq3', {'v': 1}) == 53
+
+
 @pytest.mark.parametrize('backend_name', ['sqlite'])
 async def test_sqlite_datetime_filters_match_both_layouts(db):
     await db.query('CREATE TABLE ev (id INTEGER PRIMARY KEY, name TEXT, ts TIMESTAMP)')

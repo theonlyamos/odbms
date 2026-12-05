@@ -435,3 +435,5 @@ def test_legacy_list_values_are_read():
     assert Person._decode_json('a::b', List[str]) == ['a', 'b']
     assert Person._decode_json('5', List[str]) == ['5']
     assert Person._decode_json('["x"]', List[str]) == ['x']
+    assert Person._decode_json('null', List[str]) == ['null']
+    assert Person._decode_json('{}', List[str]) == ['{}']
