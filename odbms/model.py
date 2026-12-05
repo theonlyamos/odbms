@@ -586,6 +586,8 @@ class Model(BaseModel, metaclass=ModelMetaclass):
             return {op: ([cls._id_value(v, mongo) for v in arg] if isinstance(arg, (list, tuple)) else
                          cls._id_value(arg, mongo)) for op, arg in value.items()}
         if mongo:
+            if cls._text_ids() and isinstance(value, int) and not isinstance(value, bool):
+                return str(value)  # a number is looked up as its text, as on SQL
             if isinstance(value, str) and ObjectId.is_valid(value):
                 return ObjectId(value)
             return value
