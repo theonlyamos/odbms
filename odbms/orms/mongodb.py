@@ -11,7 +11,7 @@ from bson import Decimal128, ObjectId
 from bson.errors import InvalidId
 from pymongo import AsyncMongoClient
 
-from ..database import Conditions, Database, Sort, Transaction, normalize_sort
+from ..database import Conditions, Database, Sort, TextId, Transaction, normalize_sort
 from .sql import LoopBoundPool
 
 
@@ -52,6 +52,8 @@ def _decode(value: Any) -> Any:
 
 
 def _to_object_id(value: Any) -> Any:
+    if isinstance(value, TextId):
+        return str(value)  # a text id, whatever it looks like
     if isinstance(value, str):
         try:
             return ObjectId(value)

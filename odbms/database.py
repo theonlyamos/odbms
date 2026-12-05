@@ -8,6 +8,14 @@ Conditions = Optional[Dict[str, Any]]
 Sort = Union[None, str, Sequence[Union[str, Tuple[str, Any]]], Dict[str, Any]]
 
 
+
+class TextId(str):
+    """An id that is text and stays text. MongoDB turns a 24-character hexadecimal string in an _id filter
+    into an ObjectId; a model with text ids wraps its ids in this so they are looked up as stored."""
+
+    __slots__ = ()
+
+
 def normalize_sort(sort: Sort) -> List[Tuple[str, int]]:
     """Turn the accepted sort shapes into [(field, 1|-1), ...].
 

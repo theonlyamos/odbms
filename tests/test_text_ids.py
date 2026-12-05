@@ -197,3 +197,50 @@ def test_sqlite_defaults_are_unchanged(tmp_path):
 def test_sqlite_refuses_bad_options(options):
     with pytest.raises(ValueError):
         SQLiteDB(database=':memory:', **options)
+
+
+async def test_upsert_takes_its_id_from_an_equality_anywhere_in_the_filter(db):
+    await _tables(Note)
+    nested = {'$and': [{'id': 'nested'}, {'title': 'n'}]}
+    assert await Note.update_one(nested, {'tags': ['a']}, upsert=True) == 0
+    assert await Note.update_one(nested, {'tags': ['b']}, upsert=True) == 1  # the same record, not a second
+    assert await Note.count() == 1
+    assert (await Note.get('nested')).tags == ['b']
+    await Note.update_one({'id': {'$eq': 'equal'}}, {'title': 'e'}, upsert=True)
+    assert (await Note.get('equal')).title == 'e'
+
+
+async def test_upsert_makes_an_id_when_the_filter_only_narrows_ids(db):
+    await _tables(Note)
+    await Note.update_one({'id': {'$ne': 'other'}, 'title': 'made'}, {'tags': ['u']}, upsert=True)
+    made = await Note.find_one({'title': 'made'})
+    assert _is_uuid(made.id)
+
+
+async def test_ids_that_look_like_object_ids_stay_text(db):
+    await _tables(Note)
+    lower, upper = 'abcdefabcdefabcdefabcdef', 'ABCDEFABCDEFABCDEFABCDEF'
+    if db.dbms == 'mysql':  # its text compares without case, so these two would be one id there
+        upper = '0123456789abcdef01234567'
+    await Note(id=lower, title='lower').save()
+    await Note(id=upper, title='upper').save()
+    assert await Note.count() == 2
+    assert (await Note.get(lower)).title == 'lower'
+    assert (await Note.get(upper)).title == 'upper'
+    assert [n.title for n in await Note.find_many({'id': {'$in': [upper]}})] == ['upper']
+    note = await Note.get(lower)
+    note.title = 'changed'
+    await note.save()
+    assert (await Note.get(lower)).title == 'changed' and (await Note.get(upper)).title == 'upper'
+    assert await Note.delete_many({'id': lower}) == 1
+    assert [n.id for n in await Note.find_many()] == [upper]
+
+
+async def test_a_numbered_model_tells_text_ids_apart(db):
+    await _tables(Folder, Counter)
+    padded = await Folder(id='0042', name='padded').save()
+    plain = await Folder(id='42', name='plain').save()
+    await Counter(name='a', folder=padded).save()
+    await Counter(name='b', folder=plain).save()
+    loaded = await Counter.find_many(sort='name', eager_load=['folder'])
+    assert [c.folder.name for c in loaded] == ['padded', 'plain']
