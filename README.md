@@ -267,8 +267,9 @@ odbms sqlite --database app.db
 
 ## Upgrading from 0.5
 
-0.6 doesn't detect a 0.5 schema. Unchanged, a 0.5 database opens without errors, but multi-word models read
-an empty new table and saves return no id. Do the two table steps below before running your app on 0.6.
+From 0.6.2, `create_table()` raises a `RuntimeError` pointing here when it finds a table in 0.5's layout or a
+multi-word model's table under its 0.5 name. (0.6.0 and 0.6.1 used those tables silently: multi-word models read
+an empty new table and saves returned no id.) Do the two table steps below before running your app on 0.6.
 
 - Drivers: Motor → PyMongo async, aiopg → asyncpg. Update your installed dependencies.
 - SQL tables created by `create_table` now use an auto-increment integer `id`. Tables created by 0.5 had a
@@ -279,15 +280,19 @@ an empty new table and saves return no id. Do the two table steps below before r
   db, table = DBMS.Database, User.table_name()
   await db.query(f'ALTER TABLE {table} RENAME TO {table}_v05')
   await User.create_table_async()                       # new table with an integer id
-  cols = ', '.join(c for c in User.model_fields if c != 'id')
-  await db.query(f'INSERT INTO {table} ({cols}) SELECT {cols} FROM {table}_v05')
+  async with db.transaction():
+      for row in await db.find(f'{table}_v05'):
+          row.pop('id')                                 # or row['id'] = int(row['id']) to keep integer ids
+          await User(**User.normalise(row)).save()
   await db.query(f'DROP TABLE {table}_v05')             # once you've checked the copy
   ```
 
-  Back up the database first. On SQLite, 0.5 left every `id` empty, so rows get new ids (1, 2, 3, ...). On
+  Back up the database first. The copy goes through the model because 0.5 stored every field as `TEXT`
+  (`a::b` lists, ISO datetimes): a plain `INSERT ... SELECT` works on SQLite but PostgreSQL and MySQL reject text
+  in the new `JSONB`/`JSON`, timestamp and integer columns. `created_at` and `updated_at` are kept; save hooks
+  and validators run on each row. On SQLite, 0.5 left every `id` empty, so rows get new ids (1, 2, 3, ...). On
   PostgreSQL and MySQL the 0.5 `id` column can't be empty, so rows there carry ids your code set. If those are
-  integers you want to keep, copy `id` too (leave out the `if c != 'id'`), and on PostgreSQL then run
-  `SELECT setval(pg_get_serial_sequence('users', 'id'), MAX(id)) FROM users;` so new inserts don't collide.
+  integers you want to keep, use the `int(...)` line instead of `pop`; new inserts continue above the highest id.
 - Python 3.11 or later is required.
 - Dependencies: `motor`, `aiopg`, `python-dotenv` and `pyreadline3` are no longer installed; `pymongo>=4.13`,
   `asyncpg` and `PyMySQL[rsa]` are. Code that imported them through odbms needs its own dependency.

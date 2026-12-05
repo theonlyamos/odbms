@@ -34,6 +34,50 @@ async def test_create_table_is_idempotent(db):
     assert await db.table_exists('people') or db.dbms == 'mongodb'
 
 
+async def test_create_table_refuses_v05_table_name(db):
+    if db.dbms == 'mongodb':
+        await db.insert_one('userprofiles', {'bio': 'x'})
+    else:
+        await db.query('CREATE TABLE userprofiles (bio TEXT)')
+    with pytest.raises(RuntimeError, match='Upgrading from 0.5'):
+        await UserProfile.create_table_async()
+    assert not await db.table_exists('user_profiles')
+
+
+async def test_create_table_refuses_v05_id_column(db):
+    if db.dbms == 'mongodb':
+        pytest.skip('collections have no columns')
+    id_type = 'VARCHAR(255)' if db.dbms == 'mysql' else 'TEXT'
+    await db.query(f'CREATE TABLE people (name TEXT, created_at TEXT, updated_at TEXT, id {id_type} PRIMARY KEY)')
+    with pytest.raises(RuntimeError, match='Upgrading from 0.5'):
+        await Person.create_table_async()
+
+
+async def test_v05_upgrade_recipe_from_readme(db):
+    """The README's 'Upgrading from 0.5' copy recipe, on a table in 0.5.2's layout (every field TEXT)."""
+    if db.dbms == 'mongodb':
+        pytest.skip('collections have no columns')
+    id_type = 'VARCHAR(255)' if db.dbms == 'mysql' else 'TEXT'
+    await db.query(f'CREATE TABLE people (name TEXT, tags TEXT, last_seen TEXT, created_at TIMESTAMP, '
+                   f'updated_at TIMESTAMP, id {id_type} PRIMARY KEY)')
+    await db.insert_one('people', {'id': '7', 'name': 'ama', 'tags': 'a::b', 'last_seen': '2025-01-02T03:04:05',
+                                   'created_at': datetime(2024, 5, 6, 7, 8, 9)})
+
+    table = Person.table_name()
+    await db.query(f'ALTER TABLE {table} RENAME TO {table}_v05')
+    await Person.create_table_async()
+    async with db.transaction():
+        for row in await db.find(f'{table}_v05'):
+            row['id'] = int(row['id'])
+            await Person(**Person.normalise(row)).save()
+    await db.query(f'DROP TABLE {table}_v05')
+
+    ama = await Person.get(7)
+    assert (ama.tags, ama.last_seen, ama.created_at) == (['a', 'b'], datetime(2025, 1, 2, 3, 4, 5),
+                                                          datetime(2024, 5, 6, 7, 8, 9))
+    assert (await Person(name='new').save()).id == 8
+
+
 async def test_create_table_adds_new_columns(db):
     if db.dbms == 'mongodb':
         pytest.skip('collections have no columns')
