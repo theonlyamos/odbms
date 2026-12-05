@@ -333,6 +333,7 @@ class Model(BaseModel, metaclass=ModelMetaclass):
         """Create the table if missing, add any missing columns, and create declared indexes."""
         db = cls._db()
         table = cls.table_name()
+        await cls._refuse_v05_schema(db, table)
         if db.dbms != 'mongodb':
             columns = cls._column_definitions(db.dbms)
             body = ', '.join(f'{k} {v}' for k, v in columns.items())
@@ -356,6 +357,24 @@ class Model(BaseModel, metaclass=ModelMetaclass):
                 await db.create_index(table, key, unique=field.unique, **extra)
 
     _create_table_async = create_table_async  # backwards compatible name
+
+    @classmethod
+    async def _refuse_v05_schema(cls, db, table: str) -> None:
+        """Raise instead of silently using a table/collection left in 0.5's layout (see the upgrade guide)."""
+        guide = 'See "Upgrading from 0.5" in the README: https://github.com/theonlyamos/odbms#upgrading-from-05'
+        old = _plural(cls.__name__.lower())  # 0.5's default name: no snake_case
+        if (not (cls.__table_name__ or cls.TABLE_NAME) and old != table
+                and not await db.table_exists(table) and await db.table_exists(old)):
+            raise RuntimeError(f'{cls.__name__} now uses table {table!r}, but its data is in {old!r}, the name '
+                               f'odbms 0.5 used. Rename it, or set __table_name__ = {old!r}. {guide}')
+        if db.dbms == 'mongodb':
+            return
+        cols = await db.columns(table)
+        # 0.5 appended created_at, updated_at, id (a TEXT id it never filled in); 0.6 puts its integer id first.
+        i = cols.index('id') if 'id' in cols else 0
+        if i >= 2 and cols[i - 2:i] == ['created_at', 'updated_at']:
+            raise RuntimeError(f'Table {table!r} was created by odbms 0.5: its id column is never filled in, '
+                               f'so saves would return no id. Recreate it with an integer id. {guide}')
 
     @classmethod
     async def _add_column(cls, db, table: str, name: str, info) -> None:

@@ -34,6 +34,25 @@ async def test_create_table_is_idempotent(db):
     assert await db.table_exists('people') or db.dbms == 'mongodb'
 
 
+async def test_create_table_refuses_v05_table_name(db):
+    if db.dbms == 'mongodb':
+        await db.insert_one('userprofiles', {'bio': 'x'})
+    else:
+        await db.query('CREATE TABLE userprofiles (bio TEXT)')
+    with pytest.raises(RuntimeError, match='Upgrading from 0.5'):
+        await UserProfile.create_table_async()
+    assert not await db.table_exists('user_profiles')
+
+
+async def test_create_table_refuses_v05_id_column(db):
+    if db.dbms == 'mongodb':
+        pytest.skip('collections have no columns')
+    id_type = 'VARCHAR(255)' if db.dbms == 'mysql' else 'TEXT'
+    await db.query(f'CREATE TABLE people (name TEXT, created_at TEXT, updated_at TEXT, id {id_type} PRIMARY KEY)')
+    with pytest.raises(RuntimeError, match='Upgrading from 0.5'):
+        await Person.create_table_async()
+
+
 async def test_create_table_adds_new_columns(db):
     if db.dbms == 'mongodb':
         pytest.skip('collections have no columns')
