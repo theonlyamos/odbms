@@ -4,7 +4,7 @@ Uses its own database names (odbms_test_mongo*) so it doesn't clash with tests s
 """
 import asyncio
 import os
-from urllib.parse import urlsplit, urlunsplit
+from urllib.parse import parse_qsl, quote, unquote, urlsplit, urlunsplit
 
 import pytest
 from pymongo.errors import DuplicateKeyError, OperationFailure
@@ -18,13 +18,20 @@ DB_NAME = 'odbms_test_mongo'
 
 
 def mongo_uri(database: str = '') -> str:
-    """The configured URI (credentials, options such as directConnection kept) with its database swapped."""
+    """The configured URI (credentials, their auth database, options such as directConnection kept) with its database swapped."""
     url = os.environ.get('ODBMS_TEST_MONGODB_URL')
     if not url:
         if os.environ.get('ODBMS_TEST_REQUIRE_ALL'):
             pytest.fail('ODBMS_TEST_MONGODB_URL is not set')
         pytest.skip('set ODBMS_TEST_MONGODB_URL to run mongodb tests')
-    return urlunsplit(urlsplit(url)._replace(path=f'/{database}'))
+    parts = urlsplit(url)
+    query = parts.query
+    if parts.username and 'authsource' not in {key.lower() for key, _ in parse_qsl(query, keep_blank_values=True)}:
+        # Credentials without authSource authenticate against the URI's database ('admin' if it has none).
+        # Swapping the path would move that to the test database, so name the original explicitly.
+        source = quote(unquote(parts.path.lstrip('/')), safe='') or 'admin'
+        query = '&'.join(filter(None, [query, f'authSource={source}']))
+    return urlunsplit(parts._replace(path=f'/{database}', query=query))
 
 
 @pytest.fixture
