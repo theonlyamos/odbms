@@ -189,7 +189,8 @@ class MongoDB(Database):
         if not data:
             raise ValueError("No data to update")
         update = {'$set': _encode(data)}
-        extra = {k: v for k, v in (on_insert or {}).items() if k not in data and k != '_id'}
+        # An _id here is one the caller made for a record the upsert creates (Model does, for text ids).
+        extra = {k: v for k, v in (on_insert or {}).items() if k not in data}
         if extra:
             update['$setOnInsert'] = _encode(extra)
         return update

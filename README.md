@@ -49,7 +49,7 @@ Connections then open on first use, in whichever event loop runs the query.
 
 | `dbms` | Connection arguments |
 |---|---|
-| `'sqlite'` | `database`: file path or `':memory:'` (parent folders are created) |
+| `'sqlite'` | `database`: file path or `':memory:'` (parent folders are created), plus `busy_timeout` (milliseconds to wait for another connection's lock, default 5000) and `journal_mode` (for example `'WAL'`) |
 | `'postgresql'`, `'mysql'` | `host`, `port`, `username`, `password`, `database`, plus `min_size`, `max_size` and `connect_timeout` |
 | `'mongodb'` | `host` (or a full `mongodb://` / `mongodb+srv://` URI), `port`, `username`, `password`, `database`, `options={...}` (passed to `AsyncMongoClient`) |
 
@@ -66,6 +66,25 @@ Fields are ordinary type hints. `id`, `created_at` and `updated_at` are added fo
 | `datetime` / `date` | TIMESTAMP / DATE (ISO text) | TIMESTAMP / DATE | DATETIME(6) / DATE |
 | `list`, `dict`, Pydantic model | TEXT (JSON) | JSONB | JSON |
 | `Enum` | its value's type | its value's type | its value's type |
+
+### Text ids
+
+Set `__id_type__ = str` when ids must be made by your app and not handed out by one database, for example when
+rows are created on several machines and merged later:
+
+```python
+class Note(Model):
+    __id_type__ = str            # id TEXT PRIMARY KEY (VARCHAR(64) on MySQL); set it before the table is created
+    title: str
+
+note = await Note(title='hi').save()               # note.id is a new uuid4 string
+await Note(id='device-a:17', title='mine').save()  # or choose the id yourself
+```
+
+`save()`, `insert()`, `insert_many()` and an upsert that creates a record fill in a `uuid4` when no id is given.
+Ids are kept as text everywhere (`'0042'` stays `'0042'`), and a relationship that points at such a model stores
+its id as text. On MongoDB the uuid string is the document's `_id`. A table already created with a numbered id
+isn't converted.
 
 The table name defaults to the plural snake_case class name (`UserProfile` → `user_profiles`). Set
 `__table_name__ = '...'` to override it.
@@ -267,9 +286,10 @@ odbms sqlite --database app.db
 
 ## Upgrading from 0.5
 
-From 0.6.2, `create_table()` raises a `RuntimeError` pointing here when it finds a table in 0.5's layout or a
-multi-word model's table under its 0.5 name. (0.6.0 and 0.6.1 used those tables silently: multi-word models read
-an empty new table and saves returned no id.) Do the two table steps below before running your app on 0.6.
+From 0.6.2, `create_table()` raises a `RuntimeError` (from 0.6.3 its subclass `odbms.LegacySchemaError`)
+pointing here when it finds a table in 0.5's layout or a multi-word model's table under its 0.5 name. (0.6.0 and
+0.6.1 used those tables silently: multi-word models read an empty new table and saves returned no id.) Do the
+two table steps below before running your app on 0.6.
 
 - Drivers: Motor → PyMongo async, aiopg → asyncpg. Update your installed dependencies.
 - SQL tables created by `create_table` now use an auto-increment integer `id`. Tables created by 0.5 had a

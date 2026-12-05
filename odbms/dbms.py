@@ -25,7 +25,8 @@ class DBMS:
 
         Server connections are opened lazily on first use, inside whichever event loop runs
         the query. Use initialize_async() to connect immediately and fail fast.
-        Extra options: min_size, max_size, connect_timeout; for MongoDB, options={...}
+        Extra options: min_size, max_size, connect_timeout; for SQLite, busy_timeout (milliseconds) and
+        journal_mode (e.g. 'WAL'); for MongoDB, options={...}
         is passed to AsyncMongoClient.
         """
         if dbms != 'mongodb':

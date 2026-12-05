@@ -9,7 +9,7 @@ from contextlib import asynccontextmanager
 from datetime import date, datetime, timezone
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
-from typing import Any, List
+from typing import Any, List, Optional
 
 from .sql import Result, SQLDatabase
 
@@ -78,7 +78,20 @@ class SQLiteDB(SQLDatabase):
     dbms = 'sqlite'
     unlimited = '-1'
 
-    def __init__(self, database: Any = ':memory:', **kwargs):
+    JOURNAL_MODES = ('DELETE', 'TRUNCATE', 'PERSIST', 'MEMORY', 'WAL', 'OFF')
+
+    def __init__(self, database: Any = ':memory:', busy_timeout: Optional[int] = None,
+                 journal_mode: Optional[str] = None, **kwargs):
+        """busy_timeout: milliseconds to wait for another connection's lock (SQLite's default here is 5000).
+        journal_mode: e.g. 'WAL', so other connections and processes can read while this one writes."""
+        if busy_timeout is not None and (isinstance(busy_timeout, bool) or not isinstance(busy_timeout, int)
+                                         or busy_timeout < 0):
+            raise ValueError(f'busy_timeout must be a number of milliseconds, 0 or more (got {busy_timeout!r})')
+        if journal_mode is not None:
+            if str(journal_mode).upper() not in self.JOURNAL_MODES:
+                raise ValueError(f"journal_mode must be one of {', '.join(self.JOURNAL_MODES)} (got {journal_mode!r})")
+            journal_mode = str(journal_mode).upper()
+        self._busy_timeout, self._journal_mode = busy_timeout, journal_mode
         super().__init__(database=str(database), **kwargs)
         self._conn: Any = None
         self._executor: Any = None
@@ -95,9 +108,16 @@ class SQLiteDB(SQLDatabase):
             is_uri = path.startswith('file:')
             if path != ':memory:' and not is_uri:
                 Path(path).parent.mkdir(parents=True, exist_ok=True)
-            conn = sqlite3.connect(path, check_same_thread=False, isolation_level=None, uri=is_uri)
-            conn.row_factory = sqlite3.Row
-            register_extensions(conn)
+            timeout = 5.0 if self._busy_timeout is None else self._busy_timeout / 1000
+            conn = sqlite3.connect(path, timeout=timeout, check_same_thread=False, isolation_level=None, uri=is_uri)
+            try:
+                conn.row_factory = sqlite3.Row
+                register_extensions(conn)
+                if self._journal_mode:
+                    conn.execute(f'PRAGMA journal_mode={self._journal_mode}').close()
+            except BaseException:
+                conn.close()
+                raise
             self._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix='odbms-sqlite')
             self._conn = conn
         return self._conn
