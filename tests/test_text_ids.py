@@ -244,3 +244,15 @@ async def test_a_numbered_model_tells_text_ids_apart(db):
     await Counter(name='b', folder=plain).save()
     loaded = await Counter.find_many(sort='name', eager_load=['folder'])
     assert [c.folder.name for c in loaded] == ['padded', 'plain']
+
+
+async def test_a_list_field_is_matched_by_its_value(db):
+    await _tables(Note)
+    await Note(id='empty', title='e').save()
+    await Note(id='tagged', title='t', tags=['a', 'b']).save()
+    assert [n.id for n in await Note.find_many({'tags': []})] == ['empty']
+    assert [n.id for n in await Note.find_many({'tags': ['a', 'b']})] == ['tagged']
+    assert [n.id for n in await Note.find_many({'tags': {'$ne': []}})] == ['tagged']
+    assert await Note.update_one({'id': 'empty', 'tags': []}, {'tags': ['c']}) == 1
+    assert await Note.update_one({'id': 'empty', 'tags': []}, {'tags': ['d']}) == 0
+    assert (await Note.get('empty')).tags == ['c']

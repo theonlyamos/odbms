@@ -75,6 +75,10 @@ class SQLDatabase(Database):
             return json.dumps(value, default=json_default)
         return value
 
+    def _mark(self, value: Any) -> str:
+        """The placeholder a filter compares a column with."""
+        return '%s'
+
     # WHERE / ORDER BY / LIMIT builders ---------------------------------------------
     def where(self, conditions: Conditions) -> Tuple[str, List[Any]]:
         if not conditions:
@@ -116,12 +120,12 @@ class SQLDatabase(Database):
         if op == '$eq':
             if value is None:
                 return f'{col} IS NULL', []
-            return f'{col} = %s', [self.adapt(value)]
+            return f'{col} = {self._mark(value)}', [self.adapt(value)]
         if op == '$ne':
             if value is None:
                 return f'{col} IS NOT NULL', []
             # MongoDB's $ne also matches missing/null values; mirror that.
-            return f'({col} <> %s OR {col} IS NULL)', [self.adapt(value)]
+            return f'({col} <> {self._mark(value)} OR {col} IS NULL)', [self.adapt(value)]
         if op in _COMPARISONS:
             return f'{col} {_COMPARISONS[op]} %s', [self.adapt(value)]
         if op in ('$in', '$nin'):
@@ -130,7 +134,7 @@ class SQLDatabase(Database):
             values = list(value)
             has_null = any(v is None for v in values)
             values = [v for v in values if v is not None]
-            marks = ', '.join(['%s'] * len(values))
+            marks = ', '.join(self._mark(v) for v in values)
             params = [self.adapt(v) for v in values]
             # SQL's IN never matches NULL; MongoDB's $in: [None] matches missing/null values.
             if op == '$in':
