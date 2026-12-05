@@ -267,9 +267,27 @@ odbms sqlite --database app.db
 
 ## Upgrading from 0.5
 
+0.6 doesn't detect a 0.5 schema. Unchanged, a 0.5 database opens without errors, but multi-word models read
+an empty new table and saves return no id. Do the two table steps below before running your app on 0.6.
+
 - Drivers: Motor → PyMongo async, aiopg → asyncpg. Update your installed dependencies.
 - SQL tables created by `create_table` now use an auto-increment integer `id`. Tables created by 0.5 had a
-  `TEXT` id that inserts never filled in, so recreate those tables.
+  `TEXT` id that inserts never filled in, so recreate each model's table and copy its rows across. Rename any
+  multi-word table first (see the table-name item below). For each model:
+
+  ```python
+  db, table = DBMS.Database, User.table_name()
+  await db.query(f'ALTER TABLE {table} RENAME TO {table}_v05')
+  await User.create_table_async()                       # new table with an integer id
+  cols = ', '.join(c for c in User.model_fields if c != 'id')
+  await db.query(f'INSERT INTO {table} ({cols}) SELECT {cols} FROM {table}_v05')
+  await db.query(f'DROP TABLE {table}_v05')             # once you've checked the copy
+  ```
+
+  Back up the database first. On SQLite, 0.5 left every `id` empty, so rows get new ids (1, 2, 3, ...). On
+  PostgreSQL and MySQL the 0.5 `id` column can't be empty, so rows there carry ids your code set. If those are
+  integers you want to keep, copy `id` too (leave out the `if c != 'id'`), and on PostgreSQL then run
+  `SELECT setval(pg_get_serial_sequence('users', 'id'), MAX(id)) FROM users;` so new inserts don't collide.
 - Python 3.11 or later is required.
 - Dependencies: `motor`, `aiopg`, `python-dotenv` and `pyreadline3` are no longer installed; `pymongo>=4.13`,
   `asyncpg` and `PyMySQL[rsa]` are. Code that imported them through odbms needs its own dependency.
@@ -297,9 +315,16 @@ odbms sqlite --database app.db
 - SQLite `Decimal` columns are created as `TEXT` so values keep every digit. Columns created by 0.5 as
   `NUMERIC` still round values through a float; recreate those tables to store them exactly.
 - `update_*` return the number of *matched* records on every backend.
+- `Database.insert_many()` returns the list of new ids instead of a count; use `len(...)` for the count.
+- `Database` methods no longer accept arbitrary `**kwargs`. An old call that passed extra keyword arguments now
+  raises `TypeError`, so check each call against the signatures in `odbms/database.py`.
 - `alter_table()` no longer drops columns you didn't mention; pass `drop=[...]` explicitly.
-- `MigrationManager.migrate()` and `rollback()` are now coroutines. The `add_column` operation takes
-  `column_type`.
+- `MigrationManager.migrate()` and `rollback()` are now coroutines. The `odbms.migrations.Migration` base class is
+  gone; migrations are JSON files only. 0.5's `migrate()` failed before applying anything, so there is no
+  migration history to carry over: 0.6 creates the `migrations` table and applies every file as new. If a file
+  contains changes you already made by hand, delete it or remove those operations. The `add_column`
+  operation now takes the column's type as `column_type`. In 0.5 it shared the `type` key with the operation
+  name, so rename it in old files.
 - MongoDB `find()` no longer applies a silent limit of 100.
 - Removed modules that could not be imported: `odbms.connection_pool`, `odbms.orms.base`, `odbms.mongo_model` and
   `odbms.new_model`.
