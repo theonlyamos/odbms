@@ -237,12 +237,15 @@ pip install -e ".[test]"
 pytest                                   # SQLite only
 docker compose -f docker-compose.test.yml up -d
 ODBMS_TEST_POSTGRESQL_URL=postgresql://odbms:secret@localhost:55432/odbms_test \
-ODBMS_TEST_MYSQL_URL=mysql://odbms:secret@localhost:53306/odbms_test \
+ODBMS_TEST_MYSQL_URL=mysql://root:secret@localhost:53306/odbms_test \
 ODBMS_TEST_MONGODB_URL="mongodb://localhost:57017/odbms_test?directConnection=true" \
 pytest                                   # all four databases
 ```
 
 Without a URL, that database's tests are skipped. Set `ODBMS_TEST_REQUIRE_ALL=1` to make them fail instead.
+Each run creates and drops a private database next to the URL's one (`odbms_test_<run id>`), so the URL's user
+needs CREATE/DROP DATABASE rights. That's why MySQL uses `root`: the compose file's `odbms` user only has
+privileges on `odbms_test` itself.
 
 ## License
 

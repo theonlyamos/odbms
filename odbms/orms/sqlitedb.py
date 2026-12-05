@@ -7,7 +7,7 @@ import weakref
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
 from datetime import date, datetime
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any, List
 
@@ -18,6 +18,32 @@ def _regexp(pattern: str, value: Any) -> bool:
     # Runs Python's re on the database thread: a pathological user-supplied $regex pattern stalls
     # every query on this database. Escape untrusted input (re.escape) or use $like instead.
     return value is not None and re.search(pattern, str(value)) is not None
+
+
+def _decimal_key(text: str):
+    try:
+        d = Decimal(text)
+        if d.is_finite():
+            return 0, d
+    except InvalidOperation:
+        pass
+    return 1, text  # not a number: after all numbers, in text order
+
+
+def _decimal_collation(a: str, b: str) -> int:
+    """ODBMS_DECIMAL: compares Decimal text by value, so '5' = '5.00' and '2' < '10'."""
+    a, b = _decimal_key(a), _decimal_key(b)
+    return (a > b) - (a < b)
+
+
+def _timestamp(value: Any) -> Any:
+    """ODBMS_TS: one layout for every stored timestamp ('T', microseconds), so text order is time order."""
+    if isinstance(value, str):
+        try:
+            value = datetime.fromisoformat(value)
+        except ValueError:
+            return value
+    return value.isoformat(timespec='microseconds') if isinstance(value, datetime) else value
 
 
 class SQLiteDB(SQLDatabase):
@@ -53,6 +79,8 @@ class SQLiteDB(SQLDatabase):
             conn = sqlite3.connect(path, check_same_thread=False, isolation_level=None, uri=is_uri)
             conn.row_factory = sqlite3.Row
             conn.create_function('REGEXP', 2, _regexp, deterministic=True)
+            conn.create_function('ODBMS_TS', 1, _timestamp, deterministic=True)
+            conn.create_collation('ODBMS_DECIMAL', _decimal_collation)
             self._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix='odbms-sqlite')
             self._conn = conn
         return self._conn
@@ -86,21 +114,36 @@ class SQLiteDB(SQLDatabase):
     def _operator(self, col: str, op: str, value: Any):
         values = value if op in ('$in', '$nin') and isinstance(value, (list, tuple, set, frozenset)) else [value]
         if any(isinstance(v, datetime) for v in values):
-            # Rows may hold 'YYYY-MM-DDTHH:MM:SS' or 0.5's 'YYYY-MM-DD HH:MM:SS'; compare in the 'T'
-            # layout adapt() binds. ponytail: the REPLACE() skips an index on the column.
-            col = f"REPLACE({col}, ' ', 'T')"
-        elif op in ('$lt', '$lte', '$gt', '$gte') and isinstance(value, Decimal):
-            # Decimals are stored as TEXT (exact); compare them as numbers, not strings. The CAST's
-            # NUMERIC affinity converts the bound text too. ponytail: compares as REAL past ~15 digits.
-            col = f'CAST({col} AS NUMERIC)'
+            # Rows may hold 'YYYY-MM-DDTHH:MM:SS[.ffffff]' or 0.5's 'YYYY-MM-DD HH:MM:SS[.fff]'; bring both
+            # sides to one layout. ponytail: a Python call per row, and it skips an index on the column.
+            col = f'ODBMS_TS({col})'
+            value = [_timestamp(v) for v in values] if values is value else _timestamp(value)
+        elif any(isinstance(v, Decimal) for v in values):
+            # Decimals are stored as TEXT (exact). The collation compares them by value; Decimal columns
+            # declare it too (model.py), which also covers unique indexes and ORDER BY.
+            col = f'{col} COLLATE ODBMS_DECIMAL'
         return super()._operator(col, op, value)
 
     async def _primary_key(self, table: str) -> List[str]:
         rows = await self.query(f'PRAGMA table_info({self.q(table)})')
         return [r['name'] for r in sorted(rows, key=lambda r: r['pk']) if r['pk']]
 
-    def _first_row(self, table: str, where: str) -> str:
-        return f' WHERE rowid IN (SELECT rowid FROM {self.q(table)}{where} LIMIT 1)'
+    async def _one_row(self, table: str, conditions: Any, where: str) -> str:
+        # Locate the row by its rowid under a name no column shadows (a column may be called rowid).
+        # A WITHOUT ROWID table has none, but its primary key is NOT NULL and unique.
+        cols = await self.query(f'PRAGMA table_info({self.q(table)})')
+        names = {c['name'].lower() for c in cols}
+        key = next((a for a in ('rowid', '_rowid_', 'oid') if a not in names), None)
+        if key:
+            try:
+                await self.query(f'SELECT {key} FROM {self.q(table)} LIMIT 0')
+            except sqlite3.OperationalError:  # WITHOUT ROWID
+                key = None
+        if not key:
+            key = ', '.join(self.q(c['name']) for c in sorted(cols, key=lambda c: c['pk']) if c['pk'])
+            if not key:
+                raise ValueError(f'{table}: every rowid alias is a column and there is no primary key')
+        return f' WHERE ({key}) IN (SELECT {key} FROM {self.q(table)}{where} LIMIT 1)'
 
     def _lock(self) -> asyncio.Lock:
         loop = asyncio.get_running_loop()

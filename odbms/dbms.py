@@ -67,10 +67,11 @@ class DBMS:
 
     @classmethod
     async def disconnect_async(cls) -> None:
-        if cls.Database is not None:
-            await cls.Database.disconnect()
-        cls.Database = None
-        cls._initialized = False
+        db = cls.Database
+        if db is not None:
+            await db.disconnect()
+        if cls.Database is db:  # an initialize() while it closed installed a newer database: keep that
+            cls.Database, cls._initialized = None, False
 
     @classmethod
     def disconnect(cls) -> None:

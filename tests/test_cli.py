@@ -15,7 +15,7 @@ def run_cli(*args, stdin=''):
 
 def test_parser():
     args = build_parser().parse_args(['postgresql', '--host', 'db', '--port', '5433', '--username', 'u'])
-    assert (args.dbms, args.host, args.port, args.username, args.database) == ('postgresql', 'db', 5433, 'u', 'runit')
+    assert (args.dbms, args.host, args.port, args.username, args.database) == ('postgresql', 'db', 5433, 'u', None)
     with pytest.raises(SystemExit):
         build_parser().parse_args(['oracle'])
 

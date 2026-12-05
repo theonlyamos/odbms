@@ -73,7 +73,10 @@ def _run_now_or_schedule(coro):
 # SQL column types per dialect. 'json' covers list/dict/nested models, 'pk' the id column.
 _COLUMN_TYPES = {
     # Decimal is TEXT on SQLite: NUMERIC affinity would turn '0.1000000000000000000001' into a lossy REAL.
-    'sqlite': {bool: 'BOOLEAN', int: 'INTEGER', float: 'REAL', Decimal: 'TEXT', datetime: 'TIMESTAMP',
+    # The collation (registered by SQLiteDB) makes =, ORDER BY and unique indexes compare by value; other
+    # SQLite clients can't use the column unless they register an ODBMS_DECIMAL collation too.
+    'sqlite': {bool: 'BOOLEAN', int: 'INTEGER', float: 'REAL', Decimal: 'TEXT COLLATE ODBMS_DECIMAL',
+               datetime: 'TIMESTAMP',
                date: 'DATE', str: 'TEXT', 'json': 'TEXT', 'pk': 'INTEGER PRIMARY KEY AUTOINCREMENT'},
     'postgresql': {bool: 'BOOLEAN', int: 'BIGINT', float: 'DOUBLE PRECISION', Decimal: 'NUMERIC',
                    datetime: 'TIMESTAMP', date: 'DATE', str: 'TEXT', 'json': 'JSONB',
@@ -332,9 +335,11 @@ class Model(BaseModel, metaclass=ModelMetaclass):
             body = ', '.join(f'{k} {v}' for k, v in columns.items())
             await db.query(f'CREATE TABLE IF NOT EXISTS {db.q(table)} ({body})')
             existing = set(await db.columns(table))
-            for name, info in cls.model_fields.items():
-                if name not in existing:
+            missing = {name: info for name, info in cls.model_fields.items() if name not in existing}
+            for name, info in missing.items():
+                if info.default_factory is None:
                     await cls._add_column(db, table, name, info)
+            await cls._add_factory_columns(db, table, [n for n, i in missing.items() if i.default_factory is not None])
             for key, col_type in cls._relation_columns(db.dbms).items():
                 if key not in existing:  # a relationship added after the table was created
                     await db.query(f'ALTER TABLE {db.q(table)} ADD COLUMN {db.q(key)} {col_type}')
@@ -351,23 +356,11 @@ class Model(BaseModel, metaclass=ModelMetaclass):
     async def _add_column(cls, db, table: str, name: str, info) -> None:
         """Add a column for a field that was added to the model after its table was created.
 
-        Existing rows get the field's default; a default_factory runs once per row (and gets that
-        row's data if it takes an argument). A required field with no default can't be filled
-        in, so it's refused while the table has rows rather than leaving rows that fail to load.
+        Existing rows get the field's default (default_factory fields go through _add_factory_columns).
+        A required field with no default can't be filled in, so it's refused while the table has rows
+        rather than leaving rows that fail to load.
         """
         col_type = cls.get_column_type(info.annotation, db.dbms, cls._fields.get(name))
-        if info.default_factory is not None:
-            factory = info.default_factory
-            try:  # same rule pydantic uses: a one-parameter factory gets the data
-                takes_data = len(inspect.signature(factory).parameters) == 1
-            except (TypeError, ValueError):  # builtins such as list have no signature
-                takes_data = False
-            await db.query(f'ALTER TABLE {db.q(table)} ADD COLUMN {db.q(name)} {col_type}')
-            # ponytail: one UPDATE per existing row; fine for backfills, batch it if tables get huge.
-            for row in await db.find(table, {}):
-                value = factory(cls.normalise(row)) if takes_data else factory()  # type: ignore[call-arg]
-                await db.update_one(table, {'id': row['id']}, cls._prepare_data({name: value}))
-            return
         nullable = _allows_none(info.annotation)
         default = None if info.is_required() else info.get_default()
         if default is None and not nullable and await db.count(table):
@@ -377,6 +370,29 @@ class Model(BaseModel, metaclass=ModelMetaclass):
         await db.query(f'ALTER TABLE {db.q(table)} ADD COLUMN {db.q(name)} {col_type}')
         if default is not None:
             await db.update_many(table, {name: None}, cls._prepare_data({name: default}))
+
+    @classmethod
+    async def _add_factory_columns(cls, db, table: str, names: List[str]) -> None:
+        """Add columns for default_factory fields added after the table was created and backfill every row.
+
+        Each row is built as a model without those columns, so pydantic runs each factory once per row
+        just as on load (in field order, given the validated values if it takes them). All values are
+        computed before any column exists, so a failing factory leaves no column and a retry backfills
+        again; SQLite/PostgreSQL also roll the ALTERs back if an UPDATE fails. MySQL commits DDL
+        implicitly, so there a crash mid-backfill leaves the remaining rows NULL.
+        """
+        if not names:
+            return
+        # Read outside the transaction: asyncpg can't re-plan a cached SELECT * inside one after an ALTER.
+        # ponytail: one UPDATE per existing row; fine for backfills, batch it if tables get huge.
+        values = [(row['id'], {n: getattr(inst, n) for n in names})
+                  for row in await db.find(table, {}) for inst in [cls._from_db(row)]]
+        async with (nullcontext() if db.dbms == 'mysql' else db.transaction()):
+            for name in names:
+                col_type = cls.get_column_type(cls.model_fields[name].annotation, db.dbms, cls._fields.get(name))
+                await db.query(f'ALTER TABLE {db.q(table)} ADD COLUMN {db.q(name)} {col_type}')
+            for row_id, data in values:
+                await db.update_one(table, {'id': row_id}, cls._prepare_data(data))
 
     @classmethod
     def drop_table(cls):
@@ -605,17 +621,20 @@ class Model(BaseModel, metaclass=ModelMetaclass):
             for inst in instances:
                 ids = inst._dynamic_fields.get(key) if many else [inst._dynamic_fields.get(key)]
                 wanted.extend(i for i in (ids or []) if i is not None)
+            # Key by the id as stored (what the $in filter matched), so Mongo's 1 and '1' stay apart.
+            mongo = cls._db().dbms == 'mongodb'
+            stored_id = functools.partial(cls._id_value, mongo=mongo)
             found = {}
             if wanted:
                 unique_ids = list(dict.fromkeys(wanted))
-                found = {str(r.id): r for r in await related_model.find_many({'id': {'$in': unique_ids}})}
+                found = {stored_id(r.id): r for r in await related_model.find_many({'id': {'$in': unique_ids}})}
             for inst in instances:
                 if many:
                     ids = inst._dynamic_fields.get(key) or []
-                    inst._related[rel_name] = [found[str(i)] for i in ids if str(i) in found]
+                    inst._related[rel_name] = [found[stored_id(i)] for i in ids if stored_id(i) in found]
                 else:
                     rid = inst._dynamic_fields.get(key)
-                    inst._related[rel_name] = found.get(str(rid)) if rid is not None else None
+                    inst._related[rel_name] = found.get(stored_id(rid)) if rid is not None else None
 
     # Queries -------------------------------------------------------------------------
     @classmethod
@@ -734,9 +753,15 @@ class Model(BaseModel, metaclass=ModelMetaclass):
     async def update(self, data: Dict[str, Any]) -> int:
         """Update this record in the database and on the instance."""
         self._require_id('update')
+        mongo = self._db().dbms == 'mongodb'
+        mine = self._id_value(self.id, mongo)
         for key in ('id', '_id'):
-            if key in data and str(data[key]) != str(self.id):
-                raise ValueError(f"Can't change the id of a {type(self).__name__} with update()")
+            if key in data:
+                # Compare ids as stored: on MongoDB 1 and '1' are different documents.
+                theirs = self._id_value(data[key], mongo)
+                if type(theirs) is not type(mine) or theirs != mine:
+                    raise ValueError(f"Can't change the id of a {type(self).__name__} with update()")
+        data = {k: v for k, v in data.items() if k not in ('id', '_id')}
         result = await self.update_one({'id': self.id}, data)
         for key, value in data.items():
             setattr(self, key, value)
@@ -778,7 +803,7 @@ class Model(BaseModel, metaclass=ModelMetaclass):
         # batch per relationship if deep cascades get slow. On SQL a cascade runs in one transaction.
         async with (self._atomic() if cascade else nullcontext()):
             # Follow the relationship ids as stored now, not the ones this instance may hold from an older read.
-            stored = await self.get(self.id) if cascade else None
+            stored = await self._locked_self() if cascade else None
             if stored is not None:
                 for name, field in self._fields.items():
                     if isinstance(field, RelationshipField) and field.cascade:
@@ -789,6 +814,20 @@ class Model(BaseModel, metaclass=ModelMetaclass):
             result = await self._db().delete_one(self.table_name(), self.normalise({'id': self.id}, 'params'))
         await self._run_hooks('after_delete')
         return result
+
+    async def _locked_self(self) -> Optional[Self]:
+        """Re-read this record inside the cascade's transaction, locked so nobody reassigns it meanwhile.
+
+        PostgreSQL/MySQL: SELECT ... FOR UPDATE (its rows, not a later plain read, which MySQL would serve
+        from an older snapshot). SQLite: the transaction holds the only connection, so a plain read is safe.
+        MongoDB has no transaction here: a reassignment racing the cascade can still be missed.
+        """
+        db = self._db()
+        if db.dbms not in ('postgresql', 'mysql'):
+            return await self.get(self.id)
+        where, params = db.where(self.normalise({'id': self.id}, 'params'))
+        rows = (await db._execute(f'SELECT * FROM {db.q(self.table_name())}{where} FOR UPDATE', params)).rows
+        return self._from_db(rows[0] if rows else None)
 
     # Serialisation -------------------------------------------------------------------
     def json(self, exclude: Optional[Sequence[str]] = None) -> Dict[str, Any]:  # type: ignore[override]

@@ -16,7 +16,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument('--port', type=int, help='Database port')
     parser.add_argument('--username', help='Database username')
     parser.add_argument('--password', help='Database password')
-    parser.add_argument('--database', default='runit', help='Database name (file path for sqlite)')
+    parser.add_argument('--database', help="Database name (file path for sqlite). Default: the MongoDB "
+                        "connection string's database, else 'runit'")
     parser.add_argument('-v', '--version', action='version', version=f'%(prog)s {__version__}')
     return parser
 
@@ -40,7 +41,8 @@ def main(argv: Optional[List[str]] = None) -> None:
         import readline  # noqa: F401  (line editing where available)
     except ImportError:
         pass
-    banner = (f"ODBMS console v{__version__} - connected to {args.dbms} database {args.database!r}\n"
+    where = f"database {args.database!r}" if args.database else "its default database"
+    banner = (f"ODBMS console v{__version__} - connected to {args.dbms} {where}\n"
               "`db` is the connection; run coroutines with run(...), e.g. run(db.find('users')).\n"
               "Type exit() or press Ctrl-D to quit.")
     try:

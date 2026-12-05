@@ -47,12 +47,17 @@ class MigrationManager:
         return path
 
     def load(self) -> List[Dict[str, Any]]:
-        """All migration files, oldest first."""
-        migrations = []
-        for filename in os.listdir(self.migrations_dir):
+        """All migration files, oldest first. Raises ValueError if two files share a version."""
+        migrations, files = [], {}
+        for filename in sorted(os.listdir(self.migrations_dir)):
             if filename.endswith('.json'):
                 with open(os.path.join(self.migrations_dir, filename), encoding='utf-8') as f:
-                    migrations.append(json.load(f))
+                    migration = json.load(f)
+                version = migration['version']
+                if version in files:
+                    raise ValueError(f"Duplicate migration version {version}: {files[version]} and {filename}")
+                files[version] = filename
+                migrations.append(migration)
         return sorted(migrations, key=lambda m: m['version'])
 
     async def _ensure_table(self) -> None:
@@ -109,11 +114,12 @@ class MigrationManager:
 
         If target_version is already applied, newer migrations are rolled back instead.
         """
+        migrations = self.load()  # before touching the database: raises on duplicate versions
         applied = await self.applied()
         if target_version is not None and target_version in applied:
-            return await self._rollback_to(target_version, applied)
+            return await self._rollback_to(target_version, applied, migrations)
         db = self._db()
-        pending = [m for m in self.load() if m['version'] not in applied
+        pending = [m for m in migrations if m['version'] not in applied
                    and (target_version is None or m['version'] <= target_version)]
         self._check(pending, 'up')
         done = []
@@ -127,9 +133,10 @@ class MigrationManager:
             done.append(version)
         return done
 
-    async def _rollback_to(self, target_version: str, applied: List[str]) -> List[str]:
+    async def _rollback_to(self, target_version: str, applied: List[str],
+                           migrations: List[Dict[str, Any]]) -> List[str]:
         db = self._db()
-        by_version = {m['version']: m for m in self.load()}
+        by_version = {m['version']: m for m in migrations}
         to_undo = [v for v in reversed(applied) if v > target_version]
         missing = [v for v in to_undo if v not in by_version]
         if missing:
@@ -146,8 +153,9 @@ class MigrationManager:
 
     async def rollback(self, steps: int = 1) -> List[str]:
         """Roll back the last `steps` applied migrations. Returns the versions rolled back."""
+        migrations = self.load()
         applied = await self.applied()
         if steps <= 0 or not applied:
             return []
         target = applied[-steps - 1] if steps < len(applied) else ''
-        return await self._rollback_to(target, applied)
+        return await self._rollback_to(target, applied, migrations)

@@ -30,9 +30,10 @@ class QueryCache:
                     instance._cache_lock = threading.RLock()
                     instance._default_ttl = 300.0
                     instance._max_size = 1000
-                    # Bumped by invalidate()/clear() so a read that raced a write doesn't store its stale result.
-                    instance._generations: Dict[str, int] = {}
-                    instance._epoch = 0
+                    # In-flight reads: token -> [query text, stale]. invalidate()/clear() mark matching reads
+                    # stale (same text match as stored entries) so a read that raced a write isn't cached.
+                    instance._inflight: Dict[int, list] = {}
+                    instance._tokens = itertools.count()
                     cls._instance = instance
         return cls._instance
 
@@ -73,19 +74,29 @@ class QueryCache:
         """Drop entries whose query mentions table (as a whole word). Returns how many were dropped."""
         pattern = re.compile(rf'(?<![\w]){re.escape(table)}(?![\w])', re.IGNORECASE)
         with self._cache_lock:
-            self._generations[table.lower()] = self._generations.get(table.lower(), 0) + 1
+            for read in self._inflight.values():
+                if pattern.search(read[0]):
+                    read[1] = True
             stale = [k for k, entry in self._cache.items() if pattern.search(entry[3])]
             for key in stale:
                 del self._cache[key]
             return len(stale)
 
-    def _generation(self, table: Optional[str]) -> Tuple[int, int]:
+    def _begin_read(self, query: str) -> int:
         with self._cache_lock:
-            return self._epoch, self._generations.get((table or '').lower(), 0)
+            token = next(self._tokens)
+            self._inflight[token] = [query, False]
+            return token
+
+    def _end_read(self, token: int) -> bool:
+        """Forget an in-flight read; True if no invalidate()/clear() touched it meanwhile."""
+        with self._cache_lock:
+            return not self._inflight.pop(token)[1]
 
     def clear(self) -> None:
         with self._cache_lock:
-            self._epoch += 1
+            for read in self._inflight.values():
+                read[1] = True
             self._cache.clear()
 
     def configure(self, max_size: Optional[int] = None, default_ttl: Optional[float] = None) -> None:
@@ -125,9 +136,9 @@ def cached_query(ttl: Optional[float] = None, skip_tables: Optional[List[str]] =
             params = [a if isinstance(a, plain) else f'{type(a).__qualname__}@{id(a)}' for a in args]
             return table, text, [params, kwargs], objects
 
-        def store(table, generation, text, params, result, objects):
+        def store(token, text, params, result, objects):
             with cache._cache_lock:
-                if cache._generation(table) == generation:  # else a write invalidated it while we read
+                if cache._end_read(token):  # else a write invalidated it while we read
                     cache.set(text, params, result, ttl, _keep=objects)
 
         if inspect.iscoroutinefunction(func):
@@ -138,9 +149,13 @@ def cached_query(ttl: Optional[float] = None, skip_tables: Optional[List[str]] =
                     return await func(*args, **kwargs)
                 result = cache._lookup(text, params)
                 if result is _MISS:
-                    generation = cache._generation(table)
-                    result = await func(*args, **kwargs)
-                    store(table, generation, text, params, result, objects)
+                    token = cache._begin_read(text)
+                    try:
+                        result = await func(*args, **kwargs)
+                    except BaseException:
+                        cache._end_read(token)
+                        raise
+                    store(token, text, params, result, objects)
                 return result
             return async_wrapper
 
@@ -151,9 +166,13 @@ def cached_query(ttl: Optional[float] = None, skip_tables: Optional[List[str]] =
                 return func(*args, **kwargs)
             result = cache._lookup(text, params)
             if result is _MISS:
-                generation = cache._generation(table)
-                result = func(*args, **kwargs)
-                store(table, generation, text, params, result, objects)
+                token = cache._begin_read(text)
+                try:
+                    result = func(*args, **kwargs)
+                except BaseException:
+                    cache._end_read(token)
+                    raise
+                store(token, text, params, result, objects)
             return result
         return sync_wrapper
 

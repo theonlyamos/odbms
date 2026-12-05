@@ -4,7 +4,7 @@ Uses its own database names (odbms_test_mongo*) so it doesn't clash with tests s
 """
 import asyncio
 import os
-from urllib.parse import urlsplit
+from urllib.parse import urlsplit, urlunsplit
 
 import pytest
 from pymongo.errors import DuplicateKeyError, OperationFailure
@@ -17,20 +17,26 @@ from odbms.fields import OneToOne
 DB_NAME = 'odbms_test_mongo'
 
 
-def mongo_hostport() -> str:
+def mongo_uri(database: str = '') -> str:
+    """The configured URI (credentials, options such as directConnection kept) with its database swapped."""
     url = os.environ.get('ODBMS_TEST_MONGODB_URL')
     if not url:
         if os.environ.get('ODBMS_TEST_REQUIRE_ALL'):
             pytest.fail('ODBMS_TEST_MONGODB_URL is not set')
         pytest.skip('set ODBMS_TEST_MONGODB_URL to run mongodb tests')
-    parts = urlsplit(url)
-    return f'{parts.hostname or "localhost"}:{parts.port or 27017}'
+    return urlunsplit(urlsplit(url)._replace(path=f'/{database}'))
 
 
 @pytest.fixture
-async def mongo(tmp_path):
+def mongo_settings(tmp_path):
+    # Sync: making the run's private database calls asyncio.run(), which can't run inside a loop.
+    return backend_settings('mongodb', tmp_path)
+
+
+@pytest.fixture
+async def mongo(mongo_settings):
     # The run's private database (see conftest), so emptying it can't touch anyone else's data.
-    await DBMS.initialize_async(**backend_settings('mongodb', tmp_path))
+    await DBMS.initialize_async(**mongo_settings)
     db = DBMS.Database
     for table in await db.tables():
         await db.drop_table(table)
@@ -41,7 +47,7 @@ async def mongo(tmp_path):
 
 
 async def test_uri_database_used_when_no_database_given():
-    await DBMS.initialize_async('mongodb', host=f'mongodb://{mongo_hostport()}/{DB_NAME}_uri')
+    await DBMS.initialize_async('mongodb', host=mongo_uri(f'{DB_NAME}_uri'))
     try:
         assert (await DBMS.Database._db()).name == f'{DB_NAME}_uri'
     finally:
@@ -49,12 +55,12 @@ async def test_uri_database_used_when_no_database_given():
 
 
 async def test_explicit_database_beats_uri_and_default_stays_runit():
-    await DBMS.initialize_async('mongodb', host=f'mongodb://{mongo_hostport()}/{DB_NAME}_uri', database=DB_NAME)
+    await DBMS.initialize_async('mongodb', host=mongo_uri(f'{DB_NAME}_uri'), database=DB_NAME)
     try:
         assert (await DBMS.Database._db()).name == DB_NAME
     finally:
         await DBMS.disconnect_async()
-    DBMS.initialize('mongodb', host=f'mongodb://{mongo_hostport()}')
+    DBMS.initialize('mongodb', host=mongo_uri())
     try:
         assert (await DBMS.Database._db()).name == 'runit'
     finally:

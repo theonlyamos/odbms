@@ -41,7 +41,9 @@ class MysqlDB(SQLDatabase):
     async def disconnect(self) -> None:
         await self._pool.close()
 
-    def _first_row(self, table: str, where: str) -> str:
+    async def _one_row(self, table: str, conditions: Any, where: str) -> str:
+        # UPDATE/DELETE take LIMIT natively, so no key lookup: information_schema shows the permanent
+        # table even when a session TEMPORARY table of the same name shadows it.
         return f'{where} LIMIT 1'
 
     async def _primary_key(self, table: str) -> List[str]:

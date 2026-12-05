@@ -1,5 +1,7 @@
 """MongoDB backend built on PyMongo's native asyncio API (Motor is deprecated)."""
+import asyncio
 import re
+from contextlib import asynccontextmanager
 from datetime import date, datetime
 from decimal import Decimal
 from enum import Enum
@@ -86,9 +88,16 @@ class MongoDB(Database):
     async def _coll(self, table: str):
         return (await self._db())[table]
 
-    def _session(self):
+    @asynccontextmanager
+    async def _session(self):
+        """The transaction's session (None outside one), held so that its operations, including those of
+        child tasks that inherited it, and commit/abort run one at a time (a session isn't concurrency-safe)."""
         tx = self._current_tx()
-        return tx.conn if tx else None
+        if tx is None:
+            yield None
+            return
+        async with tx.lock:
+            yield tx.conn if tx.active else None  # re-checked under the lock: it may have ended meanwhile
 
     async def connect(self) -> None:
         client = await self._client.get()
@@ -130,22 +139,23 @@ class MongoDB(Database):
     # CRUD --------------------------------------------------------------------------
     async def query(self, query: Any, params: Any = None) -> Any:
         """Run a database command, e.g. await db.query({'ping': 1})."""
-        return await (await self._db()).command(query, session=self._session())
+        async with self._session() as s:
+            return await (await self._db()).command(query, session=s)
 
     async def find(self, table: str, conditions: Conditions = None, skip: int = 0, limit: Optional[int] = None,
                    sort: Sort = None, projection: Optional[List[str]] = None) -> List[Dict[str, Any]]:
         if limit is not None and int(limit) <= 0:
             return []  # same as SQL's LIMIT 0 (MongoDB itself treats limit 0 as "no limit")
-        cursor = (await self._coll(table)).find(
-            self._filter(conditions), projection or None, session=self._session())
-        pairs = normalize_sort(sort)
-        if pairs:
-            cursor = cursor.sort(pairs)
-        if skip:
-            cursor = cursor.skip(int(skip))
-        if limit is not None:
-            cursor = cursor.limit(int(limit))
-        return [_decode(doc) for doc in await cursor.to_list(None)]
+        async with self._session() as s:
+            cursor = (await self._coll(table)).find(self._filter(conditions), projection or None, session=s)
+            pairs = normalize_sort(sort)
+            if pairs:
+                cursor = cursor.sort(pairs)
+            if skip:
+                cursor = cursor.skip(int(skip))
+            if limit is not None:
+                cursor = cursor.limit(int(limit))
+            return [_decode(doc) for doc in await cursor.to_list(None)]
 
     async def find_one(self, table: str, conditions: Conditions = None, projection: Optional[List[str]] = None,
                        sort: Sort = None) -> Optional[Dict[str, Any]]:
@@ -156,14 +166,16 @@ class MongoDB(Database):
         doc = _encode(dict(data))  # copy: PyMongo adds _id to the dict it is given
         if doc.get('_id') is None:
             doc.pop('_id', None)
-        result = await (await self._coll(table)).insert_one(doc, session=self._session())
+        async with self._session() as s:
+            result = await (await self._coll(table)).insert_one(doc, session=s)
         return str(result.inserted_id) if isinstance(result.inserted_id, ObjectId) else result.inserted_id
 
     async def insert_many(self, table: str, data: List[Dict[str, Any]]) -> List[Any]:
         if not data:
             return []
         docs = [_encode({k: v for k, v in d.items() if not (k == '_id' and v is None)}) for d in data]
-        result = await (await self._coll(table)).insert_many(docs, session=self._session())
+        async with self._session() as s:
+            result = await (await self._coll(table)).insert_many(docs, session=s)
         return [str(i) if isinstance(i, ObjectId) else i for i in result.inserted_ids]
 
     @staticmethod
@@ -179,26 +191,31 @@ class MongoDB(Database):
 
     async def update_one(self, table: str, conditions: Conditions, data: Dict[str, Any], upsert: bool = False,
                          on_insert: Conditions = None) -> int:
-        result = await (await self._coll(table)).update_one(
-            self._filter(conditions), self._set(data, on_insert), upsert=upsert, session=self._session())
+        async with self._session() as s:
+            result = await (await self._coll(table)).update_one(
+                self._filter(conditions), self._set(data, on_insert), upsert=upsert, session=s)
         return result.matched_count
 
     async def update_many(self, table: str, conditions: Conditions, data: Dict[str, Any], upsert: bool = False,
                           on_insert: Conditions = None) -> int:
-        result = await (await self._coll(table)).update_many(
-            self._filter(conditions), self._set(data, on_insert), upsert=upsert, session=self._session())
+        async with self._session() as s:
+            result = await (await self._coll(table)).update_many(
+                self._filter(conditions), self._set(data, on_insert), upsert=upsert, session=s)
         return result.matched_count
 
     async def delete_one(self, table: str, conditions: Conditions) -> int:
-        result = await (await self._coll(table)).delete_one(self._filter(conditions), session=self._session())
+        async with self._session() as s:
+            result = await (await self._coll(table)).delete_one(self._filter(conditions), session=s)
         return result.deleted_count
 
     async def delete_many(self, table: str, conditions: Conditions) -> int:
-        result = await (await self._coll(table)).delete_many(self._filter(conditions), session=self._session())
+        async with self._session() as s:
+            result = await (await self._coll(table)).delete_many(self._filter(conditions), session=s)
         return result.deleted_count
 
     async def count(self, table: str, conditions: Conditions = None) -> int:
-        return await (await self._coll(table)).count_documents(self._filter(conditions), session=self._session())
+        async with self._session() as s:
+            return await (await self._coll(table)).count_documents(self._filter(conditions), session=s)
 
     async def sum(self, table: str, column: str, conditions: Conditions = None) -> Union[int, float]:
         pipeline = [{'$match': self._filter(conditions)}, {'$group': {'_id': None, 'total': {'$sum': f'${column}'}}}]
@@ -206,8 +223,9 @@ class MongoDB(Database):
         return rows[0]['total'] if rows else 0
 
     async def aggregate(self, table: str, pipeline: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
-        cursor = await (await self._coll(table)).aggregate(pipeline, session=self._session())
-        return [_decode(doc) for doc in await cursor.to_list(None)]
+        async with self._session() as s:
+            cursor = await (await self._coll(table)).aggregate(pipeline, session=s)
+            return [_decode(doc) for doc in await cursor.to_list(None)]
 
     # Schema ------------------------------------------------------------------------
     async def create_index(self, table: str, columns: Union[str, List[str]], unique: bool = False,
@@ -218,10 +236,13 @@ class MongoDB(Database):
         extra = {}
         if assigned_only:
             extra['partialFilterExpression'] = {c: {'$type': _NOT_NULL_TYPES} for c in columns}
-        await (await self._coll(table)).create_index([(c, 1) for c in columns], unique=unique, name=name, **extra)
+        async with self._session() as s:  # inside a transaction it is created (and rolled back) with it
+            await (await self._coll(table)).create_index(
+                [(c, 1) for c in columns], unique=unique, name=name, session=s, **extra)
 
     async def drop_table(self, table: str) -> None:
-        await (await self._coll(table)).drop(session=self._session())
+        async with self._session() as s:
+            await (await self._coll(table)).drop(session=s)
 
     async def drop_collection(self, table: str) -> None:
         await self.drop_table(table)
@@ -241,19 +262,22 @@ class MongoDB(Database):
         self._tx.set(Transaction(session))
 
     async def commit(self) -> None:
-        tx = self._pop_tx()
-        tx.active = False
-        session = tx.conn
-        try:
-            await session.commit_transaction()
-        finally:
-            await session.end_session()
+        await self._end(commit=True)
 
     async def rollback(self) -> None:
+        await self._end(commit=False)
+
+    async def _end(self, commit: bool) -> None:
         tx = self._pop_tx()
-        tx.active = False
-        session = tx.conn
-        try:
-            await session.abort_transaction()
-        finally:
-            await session.end_session()
+        # Its own task, shielded: once popped, the session must be settled even if the caller is cancelled.
+        await asyncio.shield(asyncio.ensure_future(self._settle(tx, commit)))
+
+    async def _settle(self, tx: Transaction, commit: bool) -> None:
+        async with tx.lock:  # in-flight operations of child tasks finish first
+            if not tx.active:  # another task that inherited it already ended it
+                raise RuntimeError("No transaction in progress")
+            tx.active = False
+            try:
+                await (tx.conn.commit_transaction() if commit else tx.conn.abort_transaction())
+            finally:
+                await tx.conn.end_session()

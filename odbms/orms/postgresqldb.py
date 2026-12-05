@@ -15,11 +15,10 @@ _NOISE = re.compile(r"\"(?:[^\"]|\"\")*\"|'(?:[^']|'')*'|--[^\n]*|/\*.*?\*/", re
 
 
 def _returns_rows(sql: str) -> Optional[bool]:
-    """True/False when the text decides it; None for a WITH statement, which may be a plain write."""
+    """True/False when the text decides it; None for a WITH statement, which may be a plain write
+    even when a data-modifying CTE in it has RETURNING: the server's statement description decides."""
     sql = _NOISE.sub(' ', sql)
-    if _ROW_RETURNING.search(sql):
-        return True
-    return None if _LEADING_WITH.match(sql) else False
+    return None if _LEADING_WITH.match(sql) else bool(_ROW_RETURNING.search(sql))
 
 
 def _encode_json(value: Any) -> str:
@@ -74,6 +73,12 @@ class PostgresqlDB(SQLDatabase):
             'WHERE i.indrelid = to_regclass($1) AND i.indisprimary', [self.q(table)])
         return [r['name'] for r in rows]
 
+    async def _id_is_key(self, table: str) -> bool:
+        # Writes to a parent also hit its inheriting tables, which may hold the same ids: no shortcut there.
+        if await self.query('SELECT 1 FROM pg_inherits WHERE inhparent = to_regclass($1) LIMIT 1', [self.q(table)]):
+            return False
+        return await super()._id_is_key(table)
+
     async def _insert(self, sql: str, params: List[Any], data: dict) -> Any:
         rows = (await self._execute(sql + ' RETURNING *', params)).rows
         return rows[0].get('id') if rows else None
@@ -81,28 +86,45 @@ class PostgresqlDB(SQLDatabase):
     async def insert_one(self, table: str, data: dict) -> Any:
         if not (isinstance(data.get('id'), int) and data['id'] >= 1):
             return await super().insert_one(table, data)  # ids below 1 can't collide with generated ones
-        # An explicit id doesn't advance the identity sequence; move it to the new id when that is
-        # ahead of it, so later generated ids don't collide. Every insert into the table holds ROW
-        # EXCLUSIVE, so SHARE ROW EXCLUSIVE waits for in-flight inserts and holds off new ones (generated
-        # or explicit) until commit: nothing can take a sequence value between the check and setval(),
-        # so the sequence never moves back. Reads aren't blocked. (No-op for tables without an id sequence.)
-        # The INSERT stays outside this transaction so asyncpg can still re-prepare it after DDL.
-        # Inside an outer transaction the INSERT's ROW EXCLUSIVE is held to commit, so locking after it
-        # would be an upgrade that deadlocks two such transactions: lock first there.
-        # ponytail: a generated insert can still take this id between the INSERT and the lock (it then
-        # fails on the key); nextval() called directly, not through an insert, isn't held off; a
-        # transaction that already wrote to this table can still deadlock (PostgreSQL aborts one).
-        in_tx = self._current_tx() is not None
-        new_id = None if in_tx else await super().insert_one(table, data)
-        async with self.transaction():
-            await self._execute(f'LOCK TABLE {self.q(table)} IN SHARE ROW EXCLUSIVE MODE')
-            if in_tx:
-                new_id = await super().insert_one(table, data)
-            await self._execute(
-                "SELECT setval(s, %s::bigint) FROM pg_get_serial_sequence(%s, 'id') AS s "
-                'WHERE %s::bigint > COALESCE(pg_sequence_last_value(s::regclass), 0)',
-                [data['id'], self.q(table), data['id']])
-        return new_id
+        # An explicit id doesn't advance the identity sequence; move it forward past the new id so later
+        # generated ids don't collide. Lock, INSERT and setval() share one transaction, so a cancel or
+        # error rolls the row back with it. Every insert holds ROW EXCLUSIVE, so SHARE ROW EXCLUSIVE
+        # (taken before the INSERT: locking after it would be an upgrade that deadlocks two such
+        # transactions) waits for in-flight inserts and holds off new ones until commit, so nothing takes
+        # a sequence value between the read and setval(). Reads aren't blocked.
+        # ponytail: nextval() called directly, not through an insert, isn't held off; a transaction that
+        # already wrote to this table can still deadlock (PostgreSQL aborts one); with CACHE > 1 only this
+        # connection's cached values are dropped, other connections may still hand out the explicit id.
+        for retry in (True, False):
+            try:
+                async with self.transaction():
+                    await self._execute(f'LOCK TABLE {self.q(table)} IN SHARE ROW EXCLUSIVE MODE')
+                    new_id = await super().insert_one(table, data)
+                    await self._sync_sequence(table, data['id'])
+                return new_id
+            except asyncpg.InvalidCachedStatementError:
+                # DDL changed the table: asyncpg dropped its cached statements but can't re-prepare
+                # inside a transaction. Ours is rolled back, so run it again (an outer one can't be).
+                if not retry or self._current_tx() is not None:
+                    raise
+
+    async def _sync_sequence(self, table: str, new_id: int) -> None:
+        rows = (await self._execute("SELECT pg_get_serial_sequence(%s, 'id') AS s", [self.q(table)])).rows
+        seq = rows[0]['s'] if rows else None
+        if not seq:
+            return
+        # Read the sequence row itself: pg_sequence_last_value() is NULL when is_called is false (never
+        # used, or RESTARTed), when the next value is last_value itself, not start + increment.
+        s = (await self._execute(f'SELECT last_value, is_called, seqincrement AS inc, seqmax, seqcache '
+                                 f'FROM {seq}, pg_sequence WHERE seqrelid = %s::text::regclass', [seq])).rows[0]
+        if s['inc'] < 0 or new_id > s['seqmax']:
+            return  # descending sequences hand out other ids; past the max nothing more is generated
+        next_id = s['last_value'] + (s['inc'] if s['is_called'] else 0)
+        if new_id >= next_id:
+            await self._execute('SELECT setval(%s::text::regclass, %s::bigint, true)', [seq, new_id])
+        elif s['seqcache'] > 1 and s['is_called']:
+            # Unchanged position; setval() drops this connection's cached values, which may hold new_id.
+            await self._execute('SELECT setval(%s::text::regclass, %s::bigint, true)', [seq, s['last_value']])
 
     @asynccontextmanager
     async def _connection(self):

@@ -6,6 +6,7 @@ in _prepare(). Raw SQL passed to query() is sent to the driver untouched.
 import asyncio
 import json
 import threading
+from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import date, datetime
 from decimal import Decimal
@@ -19,6 +20,7 @@ from ..database import Conditions, Database, Sort, Transaction, normalize_sort
 from ..query_utils import SQLIdentifier
 
 _COMPARISONS = {'$eq': '=', '$lt': '<', '$lte': '<=', '$gt': '>', '$gte': '>='}
+_batch: ContextVar = ContextVar('odbms_batch', default=None)  # (db, transaction) an insert_many runs in
 
 
 def json_default(value: Any) -> Any:
@@ -174,6 +176,9 @@ class SQLDatabase(Database):
             async with tx.lock:
                 if tx.active:  # re-checked under the lock: commit/rollback may have run meanwhile
                     return await self._run(tx.conn, sql, params or None, many)
+        batch = _batch.get()
+        if batch is not None and batch[0] is self:  # its transaction ended mid-batch: don't finish outside it
+            raise RuntimeError("Transaction ended during insert_many")
         async with self._connection() as conn:
             return await self._run(conn, sql, params or None, many)
 
@@ -212,7 +217,9 @@ class SQLDatabase(Database):
 
     async def _insert(self, sql: str, params: List[Any], data: Dict[str, Any]) -> Any:
         result = await self._execute(sql, params)
-        return data['id'] if 'id' in data else result.lastrowid
+        if 'id' not in data or (data['id'] == 0 and self.dbms == 'mysql' and result.lastrowid):
+            return result.lastrowid  # MySQL's AUTO_INCREMENT allocates an id for an explicit 0
+        return data['id']
 
     def _insert_defaults_sql(self, table: str) -> str:
         return f'INSERT INTO {self.q(table)} DEFAULT VALUES'
@@ -223,7 +230,13 @@ class SQLDatabase(Database):
         if not data:
             return []
         async with self.transaction():
-            return [await self.insert_one(table, row) for row in data]
+            # Pin the batch to this transaction: if another task ends it (e.g. a parent rolling back
+            # while this child runs), the remaining rows fail instead of autocommitting outside it.
+            token = _batch.set((self, self._current_tx()))
+            try:
+                return [await self.insert_one(table, row) for row in data]
+            finally:
+                _batch.reset(token)
 
     async def _update(self, table: str, conditions: Conditions, data: Dict[str, Any], upsert: bool, one: bool,
                       on_insert: Conditions = None) -> int:
@@ -339,6 +352,9 @@ class SQLDatabase(Database):
         # Under the statement lock: in-flight statements from child tasks finish first, and later
         # ones see the transaction inactive and get their own connection.
         async with tx.lock:
+            if not tx.active:  # another task (e.g. a child that inherited it) already ended it and
+                # released the connection, which may now belong to a later transaction: don't touch it.
+                raise RuntimeError("No transaction in progress")
             tx.active = False
             try:
                 if commit:
@@ -426,6 +442,7 @@ class LoopBoundPool:
         self._factory = factory
         self._closer = closer
         self._pools: Dict[asyncio.AbstractEventLoop, Tuple[asyncio.Future, Any]] = {}
+        self._closing: set = set()  # close() cleanups still running
         self._lock = threading.Lock()
 
     async def get(self):
@@ -474,11 +491,18 @@ class LoopBoundPool:
         with self._lock:
             entries = list(self._pools.items())
             self._pools.clear()
-        for loop, (_, guard) in entries:
-            if loop is current:
-                await guard.aclose()
-            elif loop.is_running():
-                asyncio.run_coroutine_threadsafe(_aclose(guard), loop)
+            for loop, (_, guard) in entries:
+                if loop is current:
+                    task = asyncio.ensure_future(_aclose(guard))
+                    self._closing.add(task)
+                    task.add_done_callback(self._closing.discard)
+                elif loop.is_running():
+                    asyncio.run_coroutine_threadsafe(_aclose(guard), loop)
+            mine = [t for t in self._closing if t.get_loop() is current]
+        # Shielded: a cancelled close() can't stop a cleanup halfway (leaving the pool open with
+        # nothing left to close it); a later close() waits for it instead.
+        for task in mine:
+            await asyncio.shield(task)
 
 
 async def _aclose(agen) -> None:
