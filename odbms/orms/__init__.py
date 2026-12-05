@@ -1,5 +1,6 @@
 from .mongodb import MongoDB
-from .sqlitedb import SQLiteDB
+from .mysqldb import MysqlDB
 from .postgresqldb import PostgresqlDB
+from .sqlitedb import SQLiteDB
 
-__all__ = ['MongoDB', 'SQLiteDB', 'PostgresqlDB']
+__all__ = ['MongoDB', 'MysqlDB', 'PostgresqlDB', 'SQLiteDB']

@@ -1,181 +1,177 @@
-from datetime import datetime
-import os
+"""JSON-file migrations that run on every supported database.
+
+A migration file looks like:
+{"version": "20250101120000", "description": "add users",
+ "up":   {"operations": [{"type": "create_table", "table": "users",
+                          "columns": [{"name": "id", "type": "INTEGER PRIMARY KEY"}]}]},
+ "down": {"operations": [{"type": "drop_table", "table": "users"}]}}
+
+Operation types: create_table, drop_table, add_column ({"table", "column", "column_type"}),
+drop_column, create_index ({"table", "columns", "unique"}),
+custom_sql (SQL only) and mongodb_command (MongoDB only).
+"""
 import json
-from typing import Dict, Any, List, Optional
+import os
+import re
+from contextlib import nullcontext
+from datetime import datetime
+from typing import Any, Dict, List, Optional
+
 from .dbms import DBMS
 
-class Migration:
-    """Base class for database migrations."""
-    
-    def __init__(self, version: str, description: str):
-        self.version = version
-        self.description = description
-        self.created_at = datetime.now()
-    
-    def up(self):
-        """Implement the migration."""
-        raise NotImplementedError
-    
-    def down(self):
-        """Implement the rollback."""
-        raise NotImplementedError
+MIGRATIONS_TABLE = 'migrations'
+
 
 class MigrationManager:
-    """Manages database migrations."""
-    
+    """Creates, applies and rolls back migration files in migrations_dir."""
+
     def __init__(self, migrations_dir: str = "migrations"):
         self.migrations_dir = migrations_dir
-        self._ensure_migrations_table()
-        self._ensure_migrations_directory()
-    
-    def _ensure_migrations_directory(self):
-        """Ensure migrations directory exists."""
-        if not os.path.exists(self.migrations_dir):
-            os.makedirs(self.migrations_dir)
-    
-    def _ensure_migrations_table(self):
-        """Ensure migrations table exists in the database."""
-        if DBMS.Database.dbms != 'mongodb':
-            create_table_sql = """
-            CREATE TABLE IF NOT EXISTS migrations (
-                version VARCHAR(255) PRIMARY KEY,
-                description TEXT,
-                created_at TIMESTAMP,
-                executed_at TIMESTAMP
-            );
-            """
-            DBMS.Database.query(create_table_sql)
-        # else:
-        #     # For MongoDB, we'll create a collection if it doesn't exist
-        #     DBMS.Database.find('migrations', {}).limit(1)
-    
+        os.makedirs(self.migrations_dir, exist_ok=True)
+
+    @staticmethod
+    def _db():
+        if DBMS.Database is None:
+            raise RuntimeError("Database not initialized")
+        return DBMS.Database
+
     def create_migration(self, description: str) -> str:
-        """
-        Create a new migration file.
-        
-        @param description: Description of the migration
-        @return: Path to the created migration file
-        """
-        version = datetime.now().strftime('%Y%m%d%H%M%S')
-        filename = f"{version}_{description.lower().replace(' ', '_')}.json"
-        filepath = os.path.join(self.migrations_dir, filename)
-        
-        migration_template = {
-            "version": version,
-            "description": description,
-            "up": {
-                "operations": []
-            },
-            "down": {
-                "operations": []
-            }
-        }
-        
-        with open(filepath, 'w') as f:
-            json.dump(migration_template, f, indent=2)
-        
-        return filepath
-    
-    def _get_applied_migrations(self) -> List[str]:
-        """Get list of applied migration versions."""
-        if DBMS.Database.dbms != 'mongodb':
-            results = DBMS.Database.query("SELECT version FROM migrations ORDER BY version")
-            return [row['version'] for row in results]
-        else:
-            results = DBMS.Database.find('migrations', {}, ['version'])
-            return [doc.get('version') for doc in results if doc.get('version')]
-    
-    def _apply_migration(self, migration_data: Dict[str, Any], direction: str = 'up'):
-        """Apply a single migration."""
-        operations = migration_data[direction]['operations']
-        
-        for operation in operations:
-            op_type = operation['type']
-            if op_type == 'create_table':
-                if DBMS.Database.dbms != 'mongodb':
-                    columns = [f"{col['name']} {col['type']}" for col in operation['columns']]
-                    sql = f"CREATE TABLE {operation['table']} ({', '.join(columns)})"
-                    DBMS.Database.query(sql)
-            
-            elif op_type == 'add_column':
-                if DBMS.Database.dbms != 'mongodb':
-                    sql = f"ALTER TABLE {operation['table']} ADD COLUMN {operation['column']} {operation['type']}"
-                    DBMS.Database.query(sql)
-            
-            elif op_type == 'drop_table':
-                if DBMS.Database.dbms != 'mongodb':
-                    sql = f"DROP TABLE IF EXISTS {operation['table']}"
-                    DBMS.Database.query(sql)
-                else:
-                    DBMS.Database.command('drop', operation['table'])
-            
-            elif op_type == 'custom_sql':
-                if DBMS.Database.dbms != 'mongodb':
-                    DBMS.Database.query(operation['sql'])
-            
-            elif op_type == 'mongodb_command':
-                if DBMS.Database.dbms == 'mongodb':
-                    DBMS.Database.command(operation['command'], operation.get('options', {}))
-    
-    def migrate(self, target_version: Optional[str] = None):
-        """
-        Run migrations up to target_version.
-        If target_version is None, run all pending migrations.
-        """
-        applied = set(self._get_applied_migrations())
-        
-        # Get all migration files
-        migration_files = []
-        for filename in os.listdir(self.migrations_dir):
+        """Write an empty migration file and return its path."""
+        version = datetime.now().strftime('%Y%m%d%H%M%S%f')
+        slug = re.sub(r'[^a-z0-9]+', '_', description.lower()).strip('_')
+        path = os.path.join(self.migrations_dir, f"{version}_{slug}.json")
+        template = {"version": version, "description": description,
+                    "up": {"operations": []}, "down": {"operations": []}}
+        with open(path, 'w', encoding='utf-8') as f:
+            json.dump(template, f, indent=2)
+        return path
+
+    def load(self) -> List[Dict[str, Any]]:
+        """All migration files, oldest first. Raises ValueError if two files share a version."""
+        migrations, files = [], {}
+        for filename in sorted(os.listdir(self.migrations_dir)):
             if filename.endswith('.json'):
-                with open(os.path.join(self.migrations_dir, filename)) as f:
-                    migration_data = json.load(f)
-                    migration_files.append((migration_data['version'], migration_data))
-        
-        # Sort by version
-        migration_files.sort(key=lambda x: x[0])
-        
-        if target_version is not None:
-            # If rolling back
-            if target_version in applied:
-                for version, migration_data in reversed(migration_files):
-                    if version in applied and version > target_version:
-                        self._apply_migration(migration_data, 'down')
-                        if DBMS.Database.dbms != 'mongodb':
-                            DBMS.Database.query("DELETE FROM migrations WHERE version = %s", (version,))
-                        else:
-                            DBMS.Database.remove('migrations', {'version': version})
-        else:
-            # Apply pending migrations
-            for version, migration_data in migration_files:
-                if version not in applied:
-                    self._apply_migration(migration_data, 'up')
-                    
-                    migration_record = {
-                        'version': version,
-                        'description': migration_data['description'],
-                        'created_at': migration_data.get('created_at', datetime.now()),
-                        'executed_at': datetime.now()
-                    }
-                    
-                    if DBMS.Database.dbms != 'mongodb':
-                        DBMS.Database.query(
-                            "INSERT INTO migrations (version, description, created_at, executed_at) VALUES (%s, %s, %s, %s)",
-                            (migration_record['version'], migration_record['description'],
-                             migration_record['created_at'], migration_record['executed_at'])
-                        )
-                    else:
-                        DBMS.Database.insert('migrations', migration_record)
-    
-    def rollback(self, steps: int = 1):
+                with open(os.path.join(self.migrations_dir, filename), encoding='utf-8') as f:
+                    migration = json.load(f)
+                version = migration['version']
+                if version in files:
+                    raise ValueError(f"Duplicate migration version {version}: {files[version]} and {filename}")
+                files[version] = filename
+                migrations.append(migration)
+        return sorted(migrations, key=lambda m: m['version'])
+
+    async def _ensure_table(self) -> None:
+        db = self._db()
+        if db.dbms != 'mongodb':
+            await db.query(f'CREATE TABLE IF NOT EXISTS {db.q(MIGRATIONS_TABLE)} ('
+                           'version VARCHAR(64) PRIMARY KEY, description TEXT, executed_at TIMESTAMP)')
+
+    async def applied(self) -> List[str]:
+        """Versions already applied, oldest first."""
+        await self._ensure_table()
+        rows = await self._db().find(MIGRATIONS_TABLE, sort='version')
+        return [row['version'] for row in rows]
+
+    @staticmethod
+    def _check(migrations: List[Dict[str, Any]], direction: str) -> None:
+        """Refuse a migration whose direction has no 'operations' list (an empty list is fine)."""
+        for m in migrations:
+            ops = m.get(direction)
+            if not isinstance(ops, dict) or not isinstance(ops.get('operations'), list):
+                raise ValueError(f"Migration {m.get('version')} needs a '{direction}': {{'operations': [...]}} list")
+
+    async def _apply(self, migration: Dict[str, Any], direction: str) -> None:
+        db = self._db()
+        mongo = db.dbms == 'mongodb'
+        for op in migration[direction]['operations']:
+            kind = op['type']
+            if kind == 'create_table' and not mongo:
+                cols = ', '.join(f"{db.q(c['name'])} {c['type']}" for c in op['columns'])
+                await db.query(f"CREATE TABLE {db.q(op['table'])} ({cols})")
+            elif kind == 'drop_table':
+                await db.drop_table(op['table'])
+            elif kind == 'add_column' and not mongo:
+                await db.query(f"ALTER TABLE {db.q(op['table'])} ADD COLUMN {db.q(op['column'])} {op['column_type']}")
+            elif kind == 'drop_column' and not mongo:
+                await db.query(f"ALTER TABLE {db.q(op['table'])} DROP COLUMN {db.q(op['column'])}")
+            elif kind == 'create_index':
+                await db.create_index(op['table'], op['columns'], unique=op.get('unique', False), name=op.get('name'))
+            elif kind == 'custom_sql' and not mongo:
+                await db.query(op['sql'])
+            elif kind == 'mongodb_command' and mongo:
+                await db.query(op['command'])
+            elif kind not in ('create_table', 'add_column', 'drop_column', 'custom_sql', 'mongodb_command'):
+                raise ValueError(f"Unknown migration operation: {kind}")
+
+    @staticmethod
+    def _atomic(db):
+        # ponytail: MongoDB migrations run without a transaction (transactions need a replica set, and
+        # collection/index DDL can't join one anyway). A failing Mongo migration may be half-applied.
+        return nullcontext() if db.dbms == 'mongodb' else db.transaction()
+
+    async def migrate(self, target_version: Optional[str] = None) -> List[str]:
+        """Apply pending migrations (up to target_version if given). Returns the versions applied.
+
+        If target_version is already applied, newer migrations are rolled back instead.
         """
-        Rollback the specified number of migrations.
-        
-        @param steps: Number of migrations to roll back
-        """
-        applied = self._get_applied_migrations()
-        if not applied:
-            return
-        
-        target_version = applied[-steps-1] if steps < len(applied) else ''
-        self.migrate(target_version) 
+        migrations = self.load()  # before touching the database: raises on duplicate versions
+        applied = await self.applied()
+        if target_version is not None and target_version in applied:
+            return await self._rollback_to(target_version, applied, migrations)
+        db = self._db()
+        pending = [m for m in migrations if m['version'] not in applied
+                   and (target_version is None or m['version'] <= target_version)]
+        self._check(pending, 'up')
+        done = []
+        for migration in pending:
+            version = migration['version']
+            async with self._atomic(db):
+                await self._apply(migration, 'up')
+                await db.insert_one(MIGRATIONS_TABLE, {'version': version,
+                                                       'description': migration.get('description', ''),
+                                                       'executed_at': datetime.now()})
+            done.append(version)
+        return done
+
+    async def _recorded(self, version: str) -> bool:
+        return await self._db().count(MIGRATIONS_TABLE, {'version': version}) > 0
+
+    async def _rollback_to(self, target_version: str, applied: List[str],
+                           migrations: List[Dict[str, Any]]) -> List[str]:
+        db = self._db()
+        by_version = {m['version']: m for m in migrations}
+        to_undo = [v for v in reversed(applied) if v > target_version]
+        missing = [v for v in to_undo if v not in by_version]
+        if missing:
+            # Deleting the history row without running 'down' would leave the schema change in place.
+            raise FileNotFoundError(f"Can't roll back: migration file(s) missing for {', '.join(missing)}")
+        self._check([by_version[v] for v in to_undo], 'down')
+        undone = []
+        for version in to_undo:
+            row = None
+            try:
+                async with self._atomic(db):
+                    # Claim the version before reversing it: of several concurrent rollbacks only the
+                    # one that deletes the history row runs 'down' and reports the version as undone.
+                    row = await db.find_one(MIGRATIONS_TABLE, {'version': version})
+                    if await db.delete_one(MIGRATIONS_TABLE, {'version': version}) != 1:
+                        row = None
+                        continue
+                    await self._apply(by_version[version], 'down')
+            except BaseException:
+                # Where the transaction didn't restore the claimed row (MongoDB has none here, MySQL
+                # commits on DDL) put it back: the migration is still, at least partly, applied.
+                if row is not None and not await self._recorded(version):
+                    await db.insert_one(MIGRATIONS_TABLE, row)
+                raise
+            undone.append(version)
+        return undone
+
+    async def rollback(self, steps: int = 1) -> List[str]:
+        """Roll back the last `steps` applied migrations. Returns the versions rolled back."""
+        migrations = self.load()
+        applied = await self.applied()
+        if steps <= 0 or not applied:
+            return []
+        target = applied[-steps - 1] if steps < len(applied) else ''
+        return await self._rollback_to(target, applied, migrations)

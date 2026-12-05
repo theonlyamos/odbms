@@ -1,13 +1,10 @@
-import re
+from .fields import EmailField
 
-def validate_email(email): 
-  pattern = r'\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+.[A-Z|a-z]{2,}\b'
-  match =  re.fullmatch(pattern, email)
-  
-  if not match:
-      raise TypeError('Provide a valid email address')
-  
-  return True
 
-# print(validate_email("a._example@gmail.com.com")) # Output: True
-# print(validate_email("invalid_email")) # Output: False
+def validate_email(email: str) -> bool:
+    """Return True for a valid email address, else raise TypeError (kept for backwards compatibility)."""
+    try:
+        EmailField.validate_email(email)
+    except ValueError as exc:
+        raise TypeError('Provide a valid email address') from exc
+    return True
