@@ -97,7 +97,12 @@ class MongoDB(Database):
             yield None
             return
         async with tx.lock:
-            yield tx.conn if tx.active else None  # re-checked under the lock: it may have ended meanwhile
+            if not tx.active:
+                # Commit/abort ran while this operation waited for the lock. It was issued inside the
+                # transaction, so running it now would commit a write the caller expects to be undoable.
+                raise RuntimeError(
+                    "The transaction this operation started in has ended; it was not run outside that transaction")
+            yield tx.conn
 
     async def connect(self) -> None:
         client = await self._client.get()
@@ -248,6 +253,11 @@ class MongoDB(Database):
         await self.drop_table(table)
 
     async def tables(self) -> List[str]:
+        if self._current_tx() is not None:
+            # The server rejects listCollections on a transaction's session, and listing without the
+            # session answers from outside it (missing collections the transaction created).
+            raise RuntimeError("MongoDB can't list collections inside a transaction: "
+                               "call tables()/table_exists() before it starts or after it ends")
         return await (await self._db()).list_collection_names()
 
     async def table_exists(self, table: str) -> bool:
@@ -270,7 +280,16 @@ class MongoDB(Database):
     async def _end(self, commit: bool) -> None:
         tx = self._pop_tx()
         # Its own task, shielded: once popped, the session must be settled even if the caller is cancelled.
-        await asyncio.shield(asyncio.ensure_future(self._settle(tx, commit)))
+        # On cancel, wait for it before re-raising: the caller may disconnect next, and closing the client
+        # under a commit still in flight loses the write.
+        end = asyncio.ensure_future(self._settle(tx, commit))
+        try:
+            await asyncio.shield(end)
+        except asyncio.CancelledError:
+            await asyncio.wait([end])
+            if not end.cancelled():
+                end.exception()  # mark retrieved; the caller sees the cancellation
+            raise
 
     async def _settle(self, tx: Transaction, commit: bool) -> None:
         async with tx.lock:  # in-flight operations of child tasks finish first

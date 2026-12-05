@@ -133,6 +133,9 @@ class MigrationManager:
             done.append(version)
         return done
 
+    async def _recorded(self, version: str) -> bool:
+        return await self._db().count(MIGRATIONS_TABLE, {'version': version}) > 0
+
     async def _rollback_to(self, target_version: str, applied: List[str],
                            migrations: List[Dict[str, Any]]) -> List[str]:
         db = self._db()
@@ -145,9 +148,22 @@ class MigrationManager:
         self._check([by_version[v] for v in to_undo], 'down')
         undone = []
         for version in to_undo:
-            async with self._atomic(db):
-                await self._apply(by_version[version], 'down')
-                await db.delete_one(MIGRATIONS_TABLE, {'version': version})
+            row = None
+            try:
+                async with self._atomic(db):
+                    # Claim the version before reversing it: of several concurrent rollbacks only the
+                    # one that deletes the history row runs 'down' and reports the version as undone.
+                    row = await db.find_one(MIGRATIONS_TABLE, {'version': version})
+                    if await db.delete_one(MIGRATIONS_TABLE, {'version': version}) != 1:
+                        row = None
+                        continue
+                    await self._apply(by_version[version], 'down')
+            except BaseException:
+                # Where the transaction didn't restore the claimed row (MongoDB has none here, MySQL
+                # commits on DDL) put it back: the migration is still, at least partly, applied.
+                if row is not None and not await self._recorded(version):
+                    await db.insert_one(MIGRATIONS_TABLE, row)
+                raise
             undone.append(version)
         return undone
 

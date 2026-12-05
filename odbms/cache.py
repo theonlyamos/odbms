@@ -115,8 +115,8 @@ def cached_query(ttl: Optional[float] = None, skip_tables: Optional[List[str]] =
     """Cache a function's results by its arguments, sync or async.
 
     The cache key text is "<function> <table>" where table is the `table` keyword or the first
-    string argument after self/cls, so QueryCache().invalidate(table) clears it. Calls for a table
-    in skip_tables are never cached.
+    string argument after self/cls (passed by position or by name), so QueryCache().invalidate(table)
+    clears it. Calls for a table in skip_tables are never cached.
     """
     skip = {t.lower() for t in (skip_tables or [])}
 
@@ -125,10 +125,36 @@ def cached_query(ttl: Optional[float] = None, skip_tables: Optional[List[str]] =
         # Two functions made by one factory share module and qualname; the number keeps their entries apart.
         namespace = f"{func.__module__}.{func.__qualname__}#{next(_decorations)}"
 
+        try:
+            signature: Optional[inspect.Signature] = inspect.signature(func)
+        except (TypeError, ValueError):  # some builtins have none
+            signature = None
+
+        def ordered(args: tuple, kwargs: dict) -> list:
+            """Argument values in the function's parameter order, however each one was passed."""
+            try:
+                bound = signature.bind(*args, **kwargs) if signature else None
+            except TypeError:  # wrong arguments: the call itself will raise
+                bound = None
+            if bound is None:
+                return [*args, *kwargs.values()]
+            values: list = []
+            for name, value in bound.arguments.items():
+                kind = signature.parameters[name].kind
+                if kind is inspect.Parameter.VAR_POSITIONAL:
+                    values.extend(value)
+                elif kind is inspect.Parameter.VAR_KEYWORD:
+                    values.extend(value.values())
+                else:
+                    values.append(value)
+            return values
+
         def key_parts(args: tuple, kwargs: dict) -> Tuple[Optional[str], str, Any, list]:
             table = kwargs.get('table')
             if table is None:
-                table = next((a for a in args if isinstance(a, str)), None)
+                # Same text whether the table/SQL was passed by position or by name (read(sql=...)),
+                # so invalidate() finds the entry either way.
+                table = next((a for a in ordered(args, kwargs) if isinstance(a, str)), None)
             text = f"{namespace} {table or ''}"
             # Other objects (e.g. self) key by identity; the entry keeps them alive so the id can't be reused.
             plain = (str, int, float, bool, type(None), list, tuple, dict)
