@@ -6,6 +6,7 @@ in _prepare(). Raw SQL passed to query() is sent to the driver untouched.
 import asyncio
 import json
 import threading
+from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import date, datetime
@@ -20,7 +21,8 @@ from ..database import Conditions, Database, Sort, Transaction, normalize_sort
 from ..query_utils import SQLIdentifier
 
 _COMPARISONS = {'$eq': '=', '$lt': '<', '$lte': '<=', '$gt': '>', '$gte': '>='}
-_batch: ContextVar = ContextVar('odbms_batch', default=None)  # (db, transaction) an insert_many runs in
+_pinned: ContextVar = ContextVar('odbms_pinned', default=None)  # (db, transaction) a multi-statement operation runs in
+_ENDED = "The transaction this operation started in has ended; it was not run outside that transaction"
 
 
 def json_default(value: Any) -> Any:
@@ -171,14 +173,19 @@ class SQLDatabase(Database):
         if isinstance(params, list) and not many:
             params = tuple(params)
         tx = self._current_tx()
+        pin = _pinned.get()
+        if pin is not None and pin[0] is self and pin[1] is not tx:
+            # An earlier statement of this operation ran in a transaction that another task (e.g. a parent
+            # rolling back while this child runs) has ended since: don't finish the operation outside it.
+            raise RuntimeError(_ENDED)
         if tx is not None:
             # Tasks spawned inside a transaction inherit it; one statement at a time on its connection.
             async with tx.lock:
-                if tx.active:  # re-checked under the lock: commit/rollback may have run meanwhile
+                if tx.active:
                     return await self._run(tx.conn, sql, params or None, many)
-        batch = _batch.get()
-        if batch is not None and batch[0] is self:  # its transaction ended mid-batch: don't finish outside it
-            raise RuntimeError("Transaction ended during insert_many")
+            # Commit/rollback ran while this statement waited for the lock. It was issued inside the
+            # transaction, so running it now would autocommit a write the caller expects to be undoable.
+            raise RuntimeError(_ENDED)
         async with self._connection() as conn:
             return await self._run(conn, sql, params or None, many)
 
@@ -189,6 +196,23 @@ class SQLDatabase(Database):
         """
         result = await self._execute(query, params, raw=True)
         return result.rows if result.rows is not None else result.rowcount
+
+    @contextmanager
+    def _pin(self):
+        """Bind every statement of a multi-statement operation to the transaction it starts in.
+
+        Between two statements another task can end that transaction; the next statement then raises
+        (see _execute) instead of running in autocommit. Outside a transaction this does nothing.
+        """
+        tx, pin = self._current_tx(), _pinned.get()
+        if tx is None or (pin is not None and pin[0] is self):  # nothing to bind to / the outer pin holds
+            yield
+            return
+        token = _pinned.set((self, tx))
+        try:
+            yield
+        finally:
+            _pinned.reset(token)
 
     # CRUD --------------------------------------------------------------------------
     async def find(self, table: str, conditions: Conditions = None, skip: int = 0, limit: Optional[int] = None,
@@ -230,13 +254,10 @@ class SQLDatabase(Database):
         if not data:
             return []
         async with self.transaction():
-            # Pin the batch to this transaction: if another task ends it (e.g. a parent rolling back
-            # while this child runs), the remaining rows fail instead of autocommitting outside it.
-            token = _batch.set((self, self._current_tx()))
-            try:
+            # Pinned to this transaction: if another task ends it (e.g. a parent rolling back while
+            # this child runs), the remaining rows fail instead of autocommitting outside it.
+            with self._pin():
                 return [await self.insert_one(table, row) for row in data]
-            finally:
-                _batch.reset(token)
 
     async def _update(self, table: str, conditions: Conditions, data: Dict[str, Any], upsert: bool, one: bool,
                       on_insert: Conditions = None) -> int:
@@ -245,12 +266,17 @@ class SQLDatabase(Database):
             raise ValueError("No data to update")
         sets = ', '.join(f'{self.q(k)} = %s' for k in data)
         where, where_params = self.where(conditions)
-        sql = f'UPDATE {self.q(table)} SET {sets}' + (await self._one_row(table, conditions, where) if one else where)
-        count = (await self._execute(sql, [self.adapt(v) for v in data.values()] + where_params)).rowcount
-        # ponytail: update-then-insert, so two concurrent upserts with the same filter can both insert.
-        # Back the filter with a unique index if that matters (the insert then fails instead).
-        if count == 0 and upsert:
-            await self.insert_one(table, {**_equalities(conditions), **(on_insert or {}), **data})
+        # Pinned: the key lookup, the UPDATE and the upsert's INSERT all run in the transaction the call
+        # started in, or the call fails. (A native upsert can't replace this: ON CONFLICT / ON DUPLICATE
+        # KEY need a unique index on the filter, which is an arbitrary condition here.)
+        with self._pin():
+            sql = f'UPDATE {self.q(table)} SET {sets}' + (
+                await self._one_row(table, conditions, where) if one else where)
+            count = (await self._execute(sql, [self.adapt(v) for v in data.values()] + where_params)).rowcount
+            # ponytail: update-then-insert, so two concurrent upserts with the same filter can both insert.
+            # Back the filter with a unique index if that matters (the insert then fails instead).
+            if count == 0 and upsert:
+                await self.insert_one(table, {**_equalities(conditions), **(on_insert or {}), **data})
         return count
 
     async def update_one(self, table: str, conditions: Conditions, data: Dict[str, Any], upsert: bool = False,
@@ -263,8 +289,9 @@ class SQLDatabase(Database):
 
     async def delete_one(self, table: str, conditions: Conditions) -> int:
         where, params = self.where(conditions)
-        sql = f'DELETE FROM {self.q(table)}' + await self._one_row(table, conditions, where)
-        return (await self._execute(sql, params)).rowcount
+        with self._pin():  # the key lookup and the DELETE share the transaction the call started in
+            sql = f'DELETE FROM {self.q(table)}' + await self._one_row(table, conditions, where)
+            return (await self._execute(sql, params)).rowcount
 
     async def delete_many(self, table: str, conditions: Conditions) -> int:
         where, params = self.where(conditions)
@@ -442,7 +469,8 @@ class LoopBoundPool:
         self._factory = factory
         self._closer = closer
         self._pools: Dict[asyncio.AbstractEventLoop, Tuple[asyncio.Future, Any]] = {}
-        self._closing: set = set()  # close() cleanups still running
+        self._closing: set = set()  # close() cleanups still running on the loop that called it
+        self._remote: Dict[Any, asyncio.AbstractEventLoop] = {}  # ... and those scheduled on other threads' loops
         self._lock = threading.Lock()
 
     async def get(self):
@@ -485,8 +513,13 @@ class LoopBoundPool:
                 await self._closer(task.result())
 
     async def close(self) -> None:
-        """Close every pool: directly for the current loop, via call_soon_threadsafe for loops
-        still running in other threads. Pools of loops that already shut down were closed then."""
+        """Close every pool: directly for the current loop, on their own loop for those of loops still
+        running in other threads, and return once all of them are closed. Pools of loops that already
+        shut down were closed then.
+
+        ponytail: waits for the other loops to run the cleanup; one that is blocked (not awaiting)
+        holds this call until it resumes. A loop that shuts down first closes its pool itself.
+        """
         current = asyncio.get_running_loop()
         with self._lock:
             entries = list(self._pools.items())
@@ -497,12 +530,21 @@ class LoopBoundPool:
                     self._closing.add(task)
                     task.add_done_callback(self._closing.discard)
                 elif loop.is_running():
-                    asyncio.run_coroutine_threadsafe(_aclose(guard), loop)
+                    self._remote[asyncio.run_coroutine_threadsafe(_aclose(guard), loop)] = loop
+            self._remote = {f: l for f, l in self._remote.items() if not f.done()}
             mine = [t for t in self._closing if t.get_loop() is current]
+            remote = list(self._remote.items())  # also those an earlier close() scheduled
         # Shielded: a cancelled close() can't stop a cleanup halfway (leaving the pool open with
         # nothing left to close it); a later close() waits for it instead.
         for task in mine:
             await asyncio.shield(task)
+        for future, loop in remote:
+            # Polled, not awaited outright: a loop that shut down before running the cleanup never
+            # completes the future (it closed the pool through the guard at shutdown instead).
+            while not future.done() and not loop.is_closed():
+                await asyncio.sleep(0.01)
+            if future.done() and not future.cancelled():
+                future.result()
 
 
 async def _aclose(agen) -> None:

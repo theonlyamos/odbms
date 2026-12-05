@@ -133,20 +133,13 @@ async def test_insert_and_upsert_store_timestamps(db):
         assert first.created_at == second.created_at
 
 
-# 7. an upsert never overwrites created_at of a record another writer inserted between its calls
-async def test_upsert_keeps_created_at_of_concurrent_insert(db, monkeypatch):
+# 7. an upsert never overwrites created_at of a record that is already there (it is one backend call now,
+# so there is no gap between model calls for another writer to insert in)
+async def test_upsert_keeps_created_at_of_existing_record(db):
     await RvItem.create_table_async()
-    old, original, raced = datetime(2020, 1, 1), db.update_one, []
-
-    async def racing(table, conditions, data, upsert=False, **kwargs):
-        count = await original(table, conditions, data, upsert=upsert, **kwargs)
-        if not raced:  # right after the first (non-upsert) attempt misses, someone else inserts the record
-            raced.append(await RvItem.insert({'name': 'race', 'created_at': old}))
-        return count
-
-    monkeypatch.setattr(db, 'update_one', racing)
+    old = datetime(2020, 1, 1)
+    await RvItem.insert({'name': 'race', 'created_at': old})
     await RvItem.update_one({'name': 'race'}, {'tags': ['x']}, upsert=True)
-    monkeypatch.undo()
     rows = await RvItem.find({'name': 'race'})
     assert len(rows) == 1
     assert rows[0].created_at == old and rows[0].tags == ['x']

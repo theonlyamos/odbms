@@ -722,12 +722,12 @@ class Model(BaseModel, metaclass=ModelMetaclass):
     async def _update(cls, method, conditions: Dict[str, Any], data: Dict[str, Any], upsert: bool) -> int:
         now = datetime.now()
         table, where = cls.table_name(), cls.normalise(conditions, 'params')
-        count = await method(table, where, cls._prepare_data({**data, 'updated_at': now}))
-        if count == 0 and upsert:
-            # created_at goes in only if this inserts, so a row someone else inserted in between keeps its own.
-            count = await method(table, where, cls._prepare_data({**data, 'updated_at': now}), upsert=True,
-                                 on_insert=cls._prepare_data({'created_at': now}))
-        return count
+        values = cls._prepare_data({**data, 'updated_at': now})
+        if not upsert:
+            return await method(table, where, values)
+        # One backend call, so the update and the insert can't land on different sides of a transaction
+        # ending in between. created_at goes in only if this inserts: an existing row keeps its own.
+        return await method(table, where, values, upsert=True, on_insert=cls._prepare_data({'created_at': now}))
 
     @classmethod
     async def delete_many(cls, conditions: Dict[str, Any], cascade: bool = False) -> int:
