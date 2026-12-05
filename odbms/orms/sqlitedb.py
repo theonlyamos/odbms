@@ -6,7 +6,7 @@ import threading
 import weakref
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
-from datetime import date, datetime
+from datetime import date, datetime, timezone
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any, List
@@ -36,14 +36,33 @@ def _decimal_collation(a: str, b: str) -> int:
     return (a > b) - (a < b)
 
 
+def _utc(value: datetime) -> datetime:
+    """Aware datetimes at offset +00:00, so the same instant is the same text; naive ones unchanged."""
+    return value.astimezone(timezone.utc) if value.utcoffset() is not None else value
+
+
 def _timestamp(value: Any) -> Any:
-    """ODBMS_TS: one layout for every stored timestamp ('T', microseconds), so text order is time order."""
+    """ODBMS_TS: one layout for every stored timestamp ('T', microseconds, aware ones in UTC), so text
+    order is time order and 13:00+02:00 equals 11:00+00:00. Naive and aware values stay different."""
     if isinstance(value, str):
         try:
             value = datetime.fromisoformat(value)
         except ValueError:
             return value
-    return value.isoformat(timespec='microseconds') if isinstance(value, datetime) else value
+    return _utc(value).isoformat(timespec='microseconds') if isinstance(value, datetime) else value
+
+
+def register_extensions(conn: sqlite3.Connection) -> None:
+    """Register what odbms tables and queries need on a sqlite3 connection: the ODBMS_DECIMAL collation
+    (Decimal columns are declared with it), and the REGEXP and ODBMS_TS functions.
+
+    SQLiteDB does this for its own connection. Call it on any other sqlite3 connection that restores a
+    dump, runs VACUUM/REINDEX or reads or writes Decimal columns; without it SQLite raises
+    'no such collation sequence: ODBMS_DECIMAL'.
+    """
+    conn.create_function('REGEXP', 2, _regexp, deterministic=True)
+    conn.create_function('ODBMS_TS', 1, _timestamp, deterministic=True)
+    conn.create_collation('ODBMS_DECIMAL', _decimal_collation)
 
 
 class SQLiteDB(SQLDatabase):
@@ -78,9 +97,7 @@ class SQLiteDB(SQLDatabase):
                 Path(path).parent.mkdir(parents=True, exist_ok=True)
             conn = sqlite3.connect(path, check_same_thread=False, isolation_level=None, uri=is_uri)
             conn.row_factory = sqlite3.Row
-            conn.create_function('REGEXP', 2, _regexp, deterministic=True)
-            conn.create_function('ODBMS_TS', 1, _timestamp, deterministic=True)
-            conn.create_collation('ODBMS_DECIMAL', _decimal_collation)
+            register_extensions(conn)
             self._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix='odbms-sqlite')
             self._conn = conn
         return self._conn
@@ -100,8 +117,10 @@ class SQLiteDB(SQLDatabase):
         # sqlite3's implicit datetime adapters are deprecated (Python 3.12); store ISO-8601 text with a
         # 'T' separator. 0.5 also wrote that adapter's 'YYYY-MM-DD HH:MM:SS' layout (datetimes passed
         # straight to the driver); _operator() makes datetime filters match both.
+        # Aware datetimes are written in UTC, so ORDER BY on the stored text is time order; rows written
+        # earlier with another offset still match filters (ODBMS_TS converts them) but sort by wall clock.
         if isinstance(value, datetime):
-            return value.isoformat()
+            return _utc(value).isoformat()
         if isinstance(value, date):
             return value.isoformat()
         if isinstance(value, Decimal):
@@ -130,8 +149,9 @@ class SQLiteDB(SQLDatabase):
 
     async def _one_row(self, table: str, conditions: Any, where: str) -> str:
         # Locate the row by its rowid under a name no column shadows (a column may be called rowid).
+        # table_xinfo, not table_info: that one leaves out generated columns, which shadow rowid too.
         # A WITHOUT ROWID table has none, but its primary key is NOT NULL and unique.
-        cols = await self.query(f'PRAGMA table_info({self.q(table)})')
+        cols = await self.query(f'PRAGMA table_xinfo({self.q(table)})')
         names = {c['name'].lower() for c in cols}
         key = next((a for a in ('rowid', '_rowid_', 'oid') if a not in names), None)
         if key:
