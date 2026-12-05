@@ -36,6 +36,7 @@ def main(argv: Optional[List[str]] = None) -> None:
             args.dbms, host=args.host, port=args.port, username=args.username,
             password=args.password, database=args.database))
     except Exception as exc:
+        loop.close()
         raise SystemExit(f"Could not connect to {args.dbms}: {exc}")
     try:
         import readline  # noqa: F401  (line editing where available)

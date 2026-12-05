@@ -1,8 +1,6 @@
 """DBMS setup/teardown, including use from plain synchronous code."""
 import asyncio
-import gc
 import os
-import warnings
 
 import pytest
 
@@ -48,11 +46,6 @@ async def test_initialize_async_fails_fast_on_bad_server(dbms):
         await DBMS.initialize_async(dbms, host='127.0.0.1', port=1, username='u', password='p', database='x',
                                     **options)
     assert DBMS.Database is None and not DBMS.is_connected()
-    if dbms == 'mongodb':
-        # PyMongo 4.20 leaves the refused socket for the garbage collector even after client.close().
-        with warnings.catch_warnings():
-            warnings.simplefilter('ignore', ResourceWarning)
-            gc.collect()
 
 
 async def test_failed_first_connection_is_retried(settings):
