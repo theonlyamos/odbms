@@ -10,10 +10,18 @@ services:
     image: postgres:18
     environment: {POSTGRES_USER: odbms, POSTGRES_PASSWORD: secret, POSTGRES_DB: odbms_test}
     ports: ["127.0.0.1:55432:5432"]
+    healthcheck:  # lets `docker compose up --wait` return only once the server accepts connections
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "odbms", "-d", "odbms_test"]
+      interval: 2s
+      retries: 60
   mysql:
     image: mysql:9
     environment: {MYSQL_USER: odbms, MYSQL_PASSWORD: secret, MYSQL_DATABASE: odbms_test, MYSQL_ROOT_PASSWORD: secret}
     ports: ["127.0.0.1:53306:3306"]
+    healthcheck:  # 127.0.0.1: the TCP listener only opens once initialization has finished
+      test: ["CMD", "mysqladmin", "ping", "-h", "127.0.0.1", "-uroot", "-psecret"]
+      interval: 2s
+      retries: 90
   mongo:
     image: mongo:8
     command: ["--replSet", "rs0", "--bind_ip_all"]  # replica set: needed for transactions
