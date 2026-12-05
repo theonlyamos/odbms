@@ -1,8 +1,8 @@
-__version__ = '0.6.2'
+__version__ = '0.6.3'
 
 from .dbms import DBMS
 from .database import Database
-from .model import Model, PyObjectId
+from .model import LegacySchemaError, Model, PyObjectId
 from .query_utils import SQLIdentifier, QueryBuilder
 from .cache import QueryCache, cached_query
 from .fields import (
@@ -36,6 +36,7 @@ __all__ = [
     'DBMS',
     'Database',
     'Model',
+    'LegacySchemaError',
     'PyObjectId',
     'SQLIdentifier',
     'QueryBuilder',
