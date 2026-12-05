@@ -1,4 +1,5 @@
 import asyncio
+import contextvars
 import functools
 import inspect
 import json
@@ -22,6 +23,8 @@ from .fields import ComputedField, Field as ModelField, ManyToMany, OneToMany, O
 _inflect = inflect.engine()
 _plural = functools.lru_cache(maxsize=None)(_inflect.plural)
 _registry: Dict[str, Type['Model']] = {}
+# Records the cascade running in this task already reached: {(table, id type, id)}; None outside a cascade.
+_cascading: contextvars.ContextVar = contextvars.ContextVar('odbms_cascading', default=None)
 
 
 def _to_str_id(value: Any) -> Any:
@@ -343,6 +346,8 @@ class Model(BaseModel, metaclass=ModelMetaclass):
             for key, col_type in cls._relation_columns(db.dbms).items():
                 if key not in existing:  # a relationship added after the table was created
                     await db.query(f'ALTER TABLE {db.q(table)} ADD COLUMN {db.q(key)} {col_type}')
+            if db.dbms == 'mysql':
+                await cls._backfill_pending(db, table)
         for name, field in cls._fields.items():
             if field.unique or field.index:
                 key = cls._relation_key(name, field) if isinstance(field, RelationshipField) else name
@@ -358,7 +363,9 @@ class Model(BaseModel, metaclass=ModelMetaclass):
 
         Existing rows get the field's default (default_factory fields go through _add_factory_columns).
         A required field with no default can't be filled in, so it's refused while the table has rows
-        rather than leaving rows that fail to load.
+        rather than leaving rows that fail to load. On SQLite/PostgreSQL the column and its backfill
+        commit together, so a failed backfill leaves no column and a retry starts over. MySQL commits
+        DDL implicitly: see _backfill_pending.
         """
         col_type = cls.get_column_type(info.annotation, db.dbms, cls._fields.get(name))
         nullable = _allows_none(info.annotation)
@@ -367,32 +374,70 @@ class Model(BaseModel, metaclass=ModelMetaclass):
             raise RuntimeError(
                 f"Can't add column {name!r} to {table!r}: existing rows have no value for it and the field "
                 f"has no default. Give the field a default (or make it Optional), or migrate the data first.")
-        await db.query(f'ALTER TABLE {db.q(table)} ADD COLUMN {db.q(name)} {col_type}')
-        if default is not None:
-            await db.update_many(table, {name: None}, cls._prepare_data({name: default}))
+        async with cls._schema_change(db):
+            await db.query(f'ALTER TABLE {db.q(table)} ADD COLUMN {db.q(name)} {col_type}')
+            if default is not None:
+                await db.update_many(table, {name: None}, cls._prepare_data({name: default}))
+
+    @staticmethod
+    def _schema_change(db):
+        """A transaction where DDL is transactional (SQLite, PostgreSQL); MySQL commits DDL implicitly."""
+        return nullcontext() if db.dbms == 'mysql' else db.transaction()
 
     @classmethod
     async def _add_factory_columns(cls, db, table: str, names: List[str]) -> None:
         """Add columns for default_factory fields added after the table was created and backfill every row.
 
         Each row is built as a model without those columns, so pydantic runs each factory once per row
-        just as on load (in field order, given the validated values if it takes them). All values are
-        computed before any column exists, so a failing factory leaves no column and a retry backfills
-        again; SQLite/PostgreSQL also roll the ALTERs back if an UPDATE fails. MySQL commits DDL
-        implicitly, so there a crash mid-backfill leaves the remaining rows NULL.
+        just as on load (in field order, given the validated values if it takes them).
+
+        SQLite/PostgreSQL: one transaction adds the columns first, which takes the table's write lock,
+        and only then reads the rows, so no other writer can commit a row between the read and the
+        backfill; a failing factory or UPDATE rolls the columns back too and a retry starts over.
+        MySQL commits DDL implicitly, so there the values are computed before any column exists (a
+        failing factory leaves no column); rows another writer adds meanwhile, or that a failed or
+        interrupted backfill left NULL, are picked up by _backfill_pending.
         """
         if not names:
             return
-        # Read outside the transaction: asyncpg can't re-plan a cached SELECT * inside one after an ALTER.
-        # ponytail: one UPDATE per existing row; fine for backfills, batch it if tables get huge.
-        values = [(row['id'], {n: getattr(inst, n) for n in names})
-                  for row in await db.find(table, {}) for inst in [cls._from_db(row)]]
-        async with (nullcontext() if db.dbms == 'mysql' else db.transaction()):
+        # Not SELECT *: asyncpg can't re-plan a cached one inside a transaction after the ALTER.
+        columns = [c for c in await db.columns(table) if c not in names]
+
+        async def read():
+            return [(row['id'], {n: getattr(inst, n) for n in names})
+                    for row in await db.find(table, {}, projection=columns) for inst in [cls._from_db(row)]]
+
+        mysql = db.dbms == 'mysql'
+        async with cls._schema_change(db):
+            values = await read() if mysql else None
             for name in names:
                 col_type = cls.get_column_type(cls.model_fields[name].annotation, db.dbms, cls._fields.get(name))
                 await db.query(f'ALTER TABLE {db.q(table)} ADD COLUMN {db.q(name)} {col_type}')
-            for row_id, data in values:
+            # ponytail: one UPDATE per existing row; fine for backfills, batch it if tables get huge.
+            for row_id, data in (values if mysql else await read()):
                 await db.update_one(table, {'id': row_id}, cls._prepare_data(data))
+
+    @classmethod
+    async def _backfill_pending(cls, db, table: str) -> None:
+        """Fill NULLs left in columns whose field has a default and can't hold None (MySQL only).
+
+        MySQL can't roll a column back with its failed backfill, so create_table() resumes instead:
+        a NULL in such a column is a row the backfill didn't reach (it failed or was interrupted, or
+        another writer added the row meanwhile). The row gets what loading it would give: the default,
+        or the factory's value. Fields that allow None can't be told apart from a pending row: if their
+        backfill fails on MySQL, the rows it didn't reach keep NULL.
+        ponytail: an unindexed scan for NULLs per create_table(); track finished backfills if it gets slow.
+        """
+        names = [n for n, i in cls.model_fields.items() if n != 'id' and not _allows_none(i.annotation)
+                 and (i.default_factory is not None or (not i.is_required() and i.default is not None))]
+        if not names:
+            return
+        for row in await db.find(table, {'$or': [{n: None} for n in names]}):
+            inst = cls._from_db(row)
+            for name in names:
+                if row.get(name) is None:  # still-NULL only: don't overwrite a value written meanwhile
+                    await db.update_one(table, {'id': row['id'], name: None},
+                                        cls._prepare_data({name: getattr(inst, name)}))
 
     @classmethod
     def drop_table(cls):
@@ -731,10 +776,15 @@ class Model(BaseModel, metaclass=ModelMetaclass):
 
     @classmethod
     async def delete_many(cls, conditions: Dict[str, Any], cascade: bool = False) -> int:
-        """Delete every matching record. cascade=True also deletes relationships marked cascade=True."""
+        """Delete every matching record. cascade=True also deletes relationships marked cascade=True.
+
+        MongoDB has no transaction here: a record updated while the cascade runs is deleted even if it
+        no longer matches.
+        """
         if cascade:
             async with cls._atomic():
-                instances = await cls.find_many(conditions)
+                # Locked as they are selected: a row can't stop matching between this read and its delete.
+                instances = await cls._find_locked(conditions)
                 for inst in instances:
                     await inst.delete(cascade=True)
             return len(instances)
@@ -784,7 +834,9 @@ class Model(BaseModel, metaclass=ModelMetaclass):
             where = self.normalise({'id': self.id}, 'params')
             if not await db.update_one(table, where, data):  # an explicit id that isn't stored yet
                 try:
-                    await db.insert_one(table, data)
+                    new_id = await db.insert_one(table, data)
+                    if new_id is not None:  # the id as stored: MySQL's AUTO_INCREMENT replaces an explicit 0
+                        self.id = new_id
                 except Exception:
                     # A concurrent save inserted the same id first: update that row instead.
                     if not await db.update_one(table, where, data):
@@ -798,6 +850,21 @@ class Model(BaseModel, metaclass=ModelMetaclass):
     async def delete(self, cascade: bool = False) -> int:
         """Delete this record. cascade=True also deletes relationships marked cascade=True."""
         self._require_id('delete')
+        seen = _cascading.get()
+        token = _cascading.set(seen := set()) if cascade and seen is None else None
+        try:
+            if cascade:
+                stored_id = self._id_value(self.id, self._db().dbms == 'mongodb')
+                key = (self.table_name(), type(stored_id), stored_id)
+                if key in seen:  # a relationship cycle led back to a record this cascade is already deleting
+                    return 0
+                seen.add(key)
+            return await self._delete(cascade)
+        finally:
+            if token is not None:
+                _cascading.reset(token)
+
+    async def _delete(self, cascade: bool) -> int:
         await self._run_hooks('before_delete')
         # ponytail: cascades load and delete one related record at a time (hooks run per record);
         # batch per relationship if deep cascades get slow. On SQL a cascade runs in one transaction.
@@ -822,12 +889,22 @@ class Model(BaseModel, metaclass=ModelMetaclass):
         from an older snapshot). SQLite: the transaction holds the only connection, so a plain read is safe.
         MongoDB has no transaction here: a reassignment racing the cascade can still be missed.
         """
-        db = self._db()
+        rows = await self._find_locked({'id': self.id})
+        return rows[0] if rows else None
+
+    @classmethod
+    async def _find_locked(cls, conditions: Optional[Dict[str, Any]]) -> List[Self]:
+        """find_many() for use inside a cascade's transaction: the matching rows come back locked.
+
+        PostgreSQL/MySQL re-check the filter once they hold a row's lock, so a row another transaction
+        changed meanwhile is only returned if it still matches.
+        """
+        db = cls._db()
         if db.dbms not in ('postgresql', 'mysql'):
-            return await self.get(self.id)
-        where, params = db.where(self.normalise({'id': self.id}, 'params'))
-        rows = (await db._execute(f'SELECT * FROM {db.q(self.table_name())}{where} FOR UPDATE', params)).rows
-        return self._from_db(rows[0] if rows else None)
+            return await cls.find_many(conditions)
+        where, params = db.where(cls.normalise(conditions or {}, 'params'))
+        rows = (await db._execute(f'SELECT * FROM {db.q(cls.table_name())}{where} FOR UPDATE', params)).rows
+        return [cls(**cls.normalise(row)) for row in rows]
 
     # Serialisation -------------------------------------------------------------------
     def json(self, exclude: Optional[Sequence[str]] = None) -> Dict[str, Any]:  # type: ignore[override]
