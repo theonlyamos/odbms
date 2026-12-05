@@ -3,6 +3,7 @@ from contextlib import asynccontextmanager
 from typing import Any, List, Optional, Union
 
 import aiomysql
+from pydantic import BaseModel
 from pymysql.constants import CLIENT
 
 from .sql import LoopBoundPool, Result, SQLDatabase
@@ -34,6 +35,13 @@ class MysqlDB(SQLDatabase):
             # Don't turn "table already exists"-style notes from IF [NOT] EXISTS DDL into Python warnings.
             init_command='SET SESSION sql_notes = 0',
         )
+
+    def _mark(self, value: Any) -> str:
+        # A list or dict lives in a JSON column, and MySQL compares JSON with a string as two different
+        # things: tags = '["a"]' matches nothing. Compared as JSON it matches, whatever the key order.
+        if isinstance(value, (dict, list, tuple, set, frozenset, BaseModel)):
+            return 'CAST(%s AS JSON)'
+        return '%s'
 
     async def connect(self) -> None:
         await self._pool.get()

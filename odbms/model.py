@@ -17,7 +17,7 @@ import inflect
 from bson.objectid import ObjectId
 from pydantic import BaseModel, BeforeValidator, Field, model_validator
 
-from .database import Sort, normalize_sort
+from .database import Sort, TextId, normalize_sort
 from .dbms import DBMS
 from .fields import ComputedField, Field as ModelField, ManyToMany, OneToMany, OneToOne, RelationshipField
 
@@ -132,6 +132,22 @@ class ModelMetaclass(type(BaseModel)):
             self._set_related(name, value)
 
         return property(getter, setter, doc=f'Related {field.model} (load with fetch_related({name!r}))')
+
+
+def _names_one_id(where: Dict[str, Any]) -> bool:
+    """Whether a filter says which id a record must have (id = x, also inside $and): the id an upsert
+    gives the record it creates. 'id > x' or an id inside $or names none."""
+    for key, value in where.items():
+        if key == '$and' and isinstance(value, (list, tuple)):
+            if any(_names_one_id(sub) for sub in value if isinstance(sub, dict)):
+                return True
+        elif key in ('id', '_id'):
+            if isinstance(value, dict) and value and all(str(k).startswith('$') for k in value):
+                if value.get('$eq') is not None:
+                    return True
+            elif value is not None:
+                return True
+    return False
 
 
 class PyObjectId(ObjectId):
@@ -586,8 +602,11 @@ class Model(BaseModel, metaclass=ModelMetaclass):
             return {op: ([cls._id_value(v, mongo) for v in arg] if isinstance(arg, (list, tuple)) else
                          cls._id_value(arg, mongo)) for op, arg in value.items()}
         if mongo:
-            if cls._text_ids() and isinstance(value, int) and not isinstance(value, bool):
-                return str(value)  # a number is looked up as its text, as on SQL
+            if cls._text_ids():
+                if isinstance(value, ObjectId) or (isinstance(value, int) and not isinstance(value, bool)):
+                    value = str(value)  # looked up as its text, as on SQL
+                # Marked so the backend keeps it text: 24 hexadecimal characters are not an ObjectId here.
+                return TextId(value) if isinstance(value, str) else value
             if isinstance(value, str) and ObjectId.is_valid(value):
                 return ObjectId(value)
             return value
@@ -718,8 +737,9 @@ class Model(BaseModel, metaclass=ModelMetaclass):
                 ids = inst._dynamic_fields.get(key) if many else [inst._dynamic_fields.get(key)]
                 wanted.extend(i for i in (ids or []) if i is not None)
             # Key by the id as stored (what the $in filter matched), so Mongo's 1 and '1' stay apart.
+            # The related model's ids, not this one's: a numbered model can point at records with text ids.
             mongo = cls._db().dbms == 'mongodb'
-            stored_id = functools.partial(cls._id_value, mongo=mongo)
+            stored_id = functools.partial(related_model._id_value, mongo=mongo)
             found = {}
             if wanted:
                 unique_ids = list(dict.fromkeys(wanted))
@@ -828,8 +848,8 @@ class Model(BaseModel, metaclass=ModelMetaclass):
         # One backend call, so the update and the insert can't land on different sides of a transaction
         # ending in between. created_at goes in only if this inserts: an existing row keeps its own.
         on_insert: Dict[str, Any] = {'created_at': now}
-        if cls._text_ids() and not ({'id', '_id'} & set(where)):
-            on_insert['id'] = cls._new_id()  # the filter names no id, so a record this creates needs one
+        if cls._text_ids() and not _names_one_id(where):
+            on_insert['id'] = cls._new_id()  # the filter gives a new record no id, so it needs one
         return await method(table, where, values, upsert=True, on_insert=cls._prepare_data(on_insert))
 
     @classmethod
