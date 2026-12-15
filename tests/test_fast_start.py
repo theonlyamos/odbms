@@ -8,6 +8,7 @@ import weakref
 from datetime import datetime
 from typing import Optional
 
+import pydantic
 import pytest
 
 from odbms import DBMS, Model
@@ -193,6 +194,8 @@ def test_the_plan_belongs_to_its_own_class():
     assert child is not parent and 'seen_at' in child.datetimes and 'seen_at' not in parent.datetimes
 
 
+@pytest.mark.skipif(tuple(int(p) for p in pydantic.VERSION.split('.')[:2]) < (2, 12),
+                    reason='pydantic 2.11 itself keeps a self-referencing BaseModel alive')
 def test_a_model_that_refers_to_itself_can_be_collected():
     class SelfRef(Model):
         children: list['SelfRef'] = []
@@ -204,3 +207,23 @@ def test_a_model_that_refers_to_itself_can_be_collected():
     del SelfRef
     gc.collect()
     assert ref() is None
+
+
+def test_backends_still_import_from_dbms():
+    out = subprocess.run([sys.executable, '-W', 'ignore', '-c', '''
+import sys
+from odbms.dbms import SQLiteDB
+from odbms.orms.sqlitedb import SQLiteDB as Real
+assert SQLiteDB is Real
+assert 'pymongo' not in sys.modules and 'asyncpg' not in sys.modules and 'aiomysql' not in sys.modules
+import odbms.dbms
+for name in ('MongoDB', 'MysqlDB', 'PostgresqlDB'):
+    assert hasattr(odbms.dbms, name), name
+try:
+    from odbms.dbms import Nope
+except ImportError:
+    pass
+else:
+    raise SystemExit('Nope imported')
+'''], capture_output=True, text=True, timeout=120)
+    assert out.returncode == 0, out.stderr[-2000:]

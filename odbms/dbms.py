@@ -8,6 +8,15 @@ from .database import Database as _Database
 SUPPORTED = ('sqlite', 'postgresql', 'mysql', 'mongodb')
 
 
+def __getattr__(name: str) -> Any:
+    # Until 0.6.3 the backends were importable from here (from odbms.dbms import SQLiteDB). They are still,
+    # but now each is imported on first use, so importing odbms stays fast.
+    from . import orms
+    if name in orms.__all__:
+        return getattr(orms, name)
+    raise AttributeError(f'module {__name__!r} has no attribute {name!r}')
+
+
 class DBMS:
     """Holds the active database connection used by every Model."""
 
