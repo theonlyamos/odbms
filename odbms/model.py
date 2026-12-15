@@ -4,8 +4,8 @@ import functools
 import inspect
 import json
 import re
+import threading
 import uuid
-import weakref
 from contextlib import nullcontext
 from datetime import date, datetime
 from decimal import Decimal
@@ -22,6 +22,8 @@ from .dbms import DBMS
 from .fields import ComputedField, Field as ModelField, ManyToMany, OneToMany, OneToOne, RelationshipField
 
 
+_inflect_lock = threading.Lock()
+
 
 def _load_inflect() -> Any:
     """Import inflect without typeguard's checks on it.
@@ -31,29 +33,48 @@ def _load_inflect() -> Any:
     name is text. With the decorator standing aside while inflect is imported, loading it takes a few
     hundredths of a second and it gives the same answers. A program that already imported inflect (or
     has no typeguard) gets it as it is.
+
+    typeguard.typechecked is swapped for the length of the import, under a lock so that two threads
+    loading inflect at once can't restore each other's stand-in. Code elsewhere that reads
+    typeguard.typechecked during those few hundredths of a second would get the stand-in too, and the
+    inflect odbms loaded raises TypeError rather than typeguard's TypeCheckError on a wrong argument.
     """
     import sys
 
-    if 'inflect' not in sys.modules:
-        try:
-            import typeguard
-        except Exception:
-            typeguard = None
-        if typeguard is not None:
-            checked = typeguard.typechecked
-
-            def unchecked(target: Any = None, **_options: Any) -> Any:
-                return (lambda inner: inner) if target is None else target
-
-            typeguard.typechecked = unchecked
+    if 'inflect' in sys.modules:
+        import inflect  # waits for another thread still importing it, where sys.modules would not
+        return inflect
+    with _inflect_lock:
+        if 'inflect' not in sys.modules:
             try:
-                import inflect  # noqa: F401
+                import typeguard
             except Exception:
-                sys.modules.pop('inflect', None)  # imported the usual way below, which reports the problem
-            finally:
-                typeguard.typechecked = checked
-    import inflect
-    return inflect
+                typeguard = None
+            if typeguard is not None:
+                checked = typeguard.typechecked
+
+                def unchecked(target: Any = None, **_options: Any) -> Any:
+                    return (lambda inner: inner) if target is None else target
+
+                typeguard.typechecked = unchecked
+                try:
+                    import inflect  # noqa: F401
+                except ModuleNotFoundError as error:
+                    if error.name == 'inflect':
+                        raise
+                    _forget_inflect(sys)
+                except Exception:
+                    _forget_inflect(sys)  # imported the usual way below, which reports the problem
+                finally:
+                    typeguard.typechecked = checked
+        import inflect
+        return inflect
+
+
+def _forget_inflect(sys: Any) -> None:
+    """Drop a half-imported inflect, submodules included, so the next import starts clean."""
+    for name in [n for n in sys.modules if n == 'inflect' or n.startswith('inflect.')]:
+        sys.modules.pop(name, None)
 
 
 @functools.lru_cache(maxsize=None)
@@ -61,7 +82,10 @@ def _plural(word: str) -> str:
     """The plural of a word, as table names use it. inflect is loaded on the first call."""
     global _inflect
     if _inflect is None:
-        _inflect = _load_inflect().engine()
+        engine = _load_inflect().engine()
+        with _inflect_lock:
+            if _inflect is None:
+                _inflect = engine
     return _inflect.plural(word)
 
 
@@ -133,14 +157,14 @@ class _RowPlan:
                 self.not_none.add(name)
 
 
-_row_plans: 'weakref.WeakKeyDictionary[type, _RowPlan]' = weakref.WeakKeyDictionary()
-
-
 def _row_plan(cls: Any) -> _RowPlan:
+    # Kept in the class's own __dict__ (as _odbms_hooks is): one dict lookup per row, a subclass never
+    # reads its parent's plan, and a class that refers to itself can still be garbage-collected.
     fields = cls.model_fields
-    plan = _row_plans.get(cls)
+    plan = cls.__dict__.get('_odbms_row_plan')
     if plan is None or plan.fields is not fields:  # model_rebuild() replaces the fields
-        plan = _row_plans[cls] = _RowPlan(fields)
+        plan = _RowPlan(fields)
+        type.__setattr__(cls, '_odbms_row_plan', plan)
     return plan
 
 
