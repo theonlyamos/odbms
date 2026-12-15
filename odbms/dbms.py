@@ -1,10 +1,11 @@
 import asyncio
-from typing import Any, Optional, Union
+from typing import TYPE_CHECKING, Any, Optional, Union
 
-from .orms.mongodb import MongoDB
-from .orms.mysqldb import MysqlDB
-from .orms.postgresqldb import PostgresqlDB
-from .orms.sqlitedb import SQLiteDB
+if TYPE_CHECKING:  # imported for real when a backend is chosen (see initialize)
+    from .orms.mongodb import MongoDB
+    from .orms.mysqldb import MysqlDB
+    from .orms.postgresqldb import PostgresqlDB
+    from .orms.sqlitedb import SQLiteDB
 
 SUPPORTED = ('sqlite', 'postgresql', 'mysql', 'mongodb')
 
@@ -12,7 +13,7 @@ SUPPORTED = ('sqlite', 'postgresql', 'mysql', 'mongodb')
 class DBMS:
     """Holds the active database connection used by every Model."""
 
-    Database: Optional[Union[MongoDB, SQLiteDB, PostgresqlDB, MysqlDB]] = None
+    Database: 'Optional[Union[MongoDB, SQLiteDB, PostgresqlDB, MysqlDB]]' = None
     _initialized: bool = False
 
     @classmethod
@@ -31,15 +32,21 @@ class DBMS:
         """
         if dbms != 'mongodb':
             database = database or 'runit'
+        # Each backend is imported when it is chosen: its driver (pymongo, asyncpg, aiomysql) takes a
+        # while to load, and a program uses one of them.
         if dbms == 'sqlite':
+            from .orms.sqlitedb import SQLiteDB
             db = SQLiteDB(database=database, **options)
         elif dbms == 'postgresql':
+            from .orms.postgresqldb import PostgresqlDB
             db = PostgresqlDB(host=host, port=port or 5432, user=username, password=password,
                               database=database, **options)
         elif dbms == 'mysql':
+            from .orms.mysqldb import MysqlDB
             db = MysqlDB(host=host, port=port or 3306, user=username, password=password,
                          database=database, **options)
         elif dbms == 'mongodb':
+            from .orms.mongodb import MongoDB
             db = MongoDB(host=host, port=port or 27017, username=username, password=password,
                          database=database, **options)
         else:
