@@ -5,6 +5,7 @@ import inspect
 import json
 import re
 import uuid
+import weakref
 from contextlib import nullcontext
 from datetime import date, datetime
 from decimal import Decimal
@@ -13,7 +14,6 @@ from importlib import import_module
 from typing import (Annotated, Any, Callable, ClassVar, Dict, List, Optional, Self, Sequence, Type, Union, cast,
                     get_args, get_origin)
 
-import inflect
 from bson.objectid import ObjectId
 from pydantic import BaseModel, BeforeValidator, Field, model_validator
 
@@ -21,8 +21,51 @@ from .database import Sort, TextId, normalize_sort
 from .dbms import DBMS
 from .fields import ComputedField, Field as ModelField, ManyToMany, OneToMany, OneToOne, RelationshipField
 
-_inflect = inflect.engine()
-_plural = functools.lru_cache(maxsize=None)(_inflect.plural)
+
+
+def _load_inflect() -> Any:
+    """Import inflect without typeguard's checks on it.
+
+    inflect wraps 23 of its methods in typeguard's @typechecked, and each wrap re-reads and re-compiles
+    the whole 4,000-line module: about a second of every program start, for checks that confirm a class
+    name is text. With the decorator standing aside while inflect is imported, loading it takes a few
+    hundredths of a second and it gives the same answers. A program that already imported inflect (or
+    has no typeguard) gets it as it is.
+    """
+    import sys
+
+    if 'inflect' not in sys.modules:
+        try:
+            import typeguard
+        except Exception:
+            typeguard = None
+        if typeguard is not None:
+            checked = typeguard.typechecked
+
+            def unchecked(target: Any = None, **_options: Any) -> Any:
+                return (lambda inner: inner) if target is None else target
+
+            typeguard.typechecked = unchecked
+            try:
+                import inflect  # noqa: F401
+            except Exception:
+                sys.modules.pop('inflect', None)  # imported the usual way below, which reports the problem
+            finally:
+                typeguard.typechecked = checked
+    import inflect
+    return inflect
+
+
+@functools.lru_cache(maxsize=None)
+def _plural(word: str) -> str:
+    """The plural of a word, as table names use it. inflect is loaded on the first call."""
+    global _inflect
+    if _inflect is None:
+        _inflect = _load_inflect().engine()
+    return _inflect.plural(word)
+
+
+_inflect: Any = None
 _registry: Dict[str, Type['Model']] = {}
 # Records the cascade running in this task already reached: {(table, id type, id)}; None outside a cascade.
 _cascading: contextvars.ContextVar = contextvars.ContextVar('odbms_cascading', default=None)
@@ -63,6 +106,42 @@ def _is_json_type(annotation: Any) -> bool:
     t = _unwrap(annotation)
     origin = get_origin(t) or t
     return origin in (list, dict, set, tuple) or (inspect.isclass(t) and issubclass(t, BaseModel))
+
+
+class _RowPlan:
+    """What a model class needs to know to read a database row, worked out once per class.
+
+    Reading a row asked, for each of its columns, whether the field is a datetime, holds JSON, or can
+    be None: a walk through typing's generics every time. A list of a few hundred rows of a model
+    with many fields spent most of its time there.
+    """
+
+    __slots__ = ('fields', 'datetimes', 'json', 'not_none')
+
+    def __init__(self, fields: Dict[str, Any]):
+        self.fields = fields
+        self.datetimes: set = set()
+        self.json: Dict[str, Any] = {}
+        self.not_none: set = set()  # NULL in these columns means "use the field's default"
+        for name, info in fields.items():
+            t = _unwrap(info.annotation)
+            if t is datetime:
+                self.datetimes.add(name)
+            elif _is_json_type(t):
+                self.json[name] = t
+            if not info.is_required() and not _allows_none(info.annotation):
+                self.not_none.add(name)
+
+
+_row_plans: 'weakref.WeakKeyDictionary[type, _RowPlan]' = weakref.WeakKeyDictionary()
+
+
+def _row_plan(cls: Any) -> _RowPlan:
+    fields = cls.model_fields
+    plan = _row_plans.get(cls)
+    if plan is None or plan.fields is not fields:  # model_rebuild() replaces the fields
+        plan = _row_plans[cls] = _RowPlan(fields)
+    return plan
 
 
 def _run_now_or_schedule(coro):
@@ -222,17 +301,17 @@ class Model(BaseModel, metaclass=ModelMetaclass):
         if not isinstance(data, dict):
             return data
         result = dict(data)
+        plan = _row_plan(cls)
+        datetimes, json_fields = plan.datetimes, plan.json
         for key, value in data.items():
-            info = cls.model_fields.get(key)
-            if info is None or not isinstance(value, str):
+            if not isinstance(value, str):
                 continue
-            t = _unwrap(info.annotation)
-            if t is datetime:
+            if key in datetimes:
                 parsed = cls._parse_datetime(value)
                 if parsed is not None:
                     result[key] = parsed
-            elif _is_json_type(t):
-                result[key] = cls._decode_json(value, t)
+            elif key in json_fields:
+                result[key] = cls._decode_json(value, json_fields[key])
         return result
 
     @staticmethod
@@ -567,9 +646,8 @@ class Model(BaseModel, metaclass=ModelMetaclass):
             content.pop('_dynamic_fields', None)
             if '_id' in content:
                 content['id'] = _to_str_id(content.pop('_id'))
-            fields = cls.model_fields
-            for key in [k for k, v in content.items() if v is None and k in fields
-                        and not fields[k].is_required() and not _allows_none(fields[k].annotation)]:
+            not_none = _row_plan(cls).not_none
+            for key in [k for k, v in content.items() if v is None and k in not_none]:
                 del content[key]  # NULL in a column whose field can't hold None -> the field's default
             for name, field in cls._fields.items():
                 if isinstance(field, (OneToMany, ManyToMany)):
