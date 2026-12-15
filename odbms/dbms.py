@@ -1,19 +1,26 @@
 import asyncio
-from typing import TYPE_CHECKING, Any, Optional, Union
+from typing import Any, Optional
 
-if TYPE_CHECKING:  # imported for real when a backend is chosen (see initialize)
-    from .orms.mongodb import MongoDB
-    from .orms.mysqldb import MysqlDB
-    from .orms.postgresqldb import PostgresqlDB
-    from .orms.sqlitedb import SQLiteDB
+# The backends (MongoDB, SQLiteDB, PostgresqlDB, MysqlDB) are imported when one is chosen (see
+# initialize). Each is a Database, so the annotation names that and typing.get_type_hints(DBMS) works.
+from .database import Database as _Database
 
 SUPPORTED = ('sqlite', 'postgresql', 'mysql', 'mongodb')
+
+
+def __getattr__(name: str) -> Any:
+    # Until 0.6.3 the backends were importable from here (from odbms.dbms import SQLiteDB). They are still,
+    # but now each is imported on first use, so importing odbms stays fast.
+    from . import orms
+    if name in orms.__all__:
+        return getattr(orms, name)
+    raise AttributeError(f'module {__name__!r} has no attribute {name!r}')
 
 
 class DBMS:
     """Holds the active database connection used by every Model."""
 
-    Database: 'Optional[Union[MongoDB, SQLiteDB, PostgresqlDB, MysqlDB]]' = None
+    Database: Optional[_Database] = None
     _initialized: bool = False
 
     @classmethod
